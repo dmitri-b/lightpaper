@@ -145,6 +145,21 @@ private let maxBurstPhotos = 30
 private let minimumProminentFaceHeightFraction: CGFloat = 0.14
 private let minimumProminentBodyHeightFraction: CGFloat = 0.45
 
+// Blurred photos (camera shake, a missed focus, a subject that moved) and frames
+// that came out nearly black are skipped. Two on-device checks have to agree, on
+// the photo at `blurAnalysisLongSide` pixels: Vision's image-quality model rates
+// it below `blurryQualityScore` (on -1...1), and no part of it is sharp (see
+// `sharpestRegion`). Neither works alone on a library like this. The model marks
+// down good night cityscapes. Sharpness alone marks down shallow-focus portraits,
+// whose only sharp part is a smooth face, along with mist, dunes and open water.
+// On 3,538 real previews the pair caught 21 (0.6%): shake, motion blur, a missed
+// focus or a black frame, plus a couple of shots that are soft by nature (steam,
+// clouds). The model needs macOS 15, so on Sonoma nothing is skipped.
+private let blurryQualityScore: Float = -0.25
+private let blurrySharpness: Float = 800
+private let blurAnalysisLongSide = 640
+private let sharpnessGrid = 4
+
 // About how many photos one screen should show, whatever its size: few enough
 // that each is large, enough to read as a mosaic. The mosaic always uses a whole
 // number of rows that exactly fills the screen (no gaps, no black bands); the row
@@ -759,14 +774,24 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
     // Keep the indexing screen (which shows the version) up long enough to read,
     // even when the cached index loads almost instantly.
     private let minimumIndexingDuration: TimeInterval = 2.5
+    // How long a screen stays up, from the moment it is presented.
+    private var screenDwell: TimeInterval {
+        isPreview ? 11 : 14
+    }
+    // How often the host calls `animateOneFrame`, which only checks the clock.
+    // It has to be much shorter than the dwell: the host ticks at exactly this
+    // interval, so with ticks a dwell apart, a screen that took any time at all to
+    // prepare just missed the next tick and stayed up for two dwells.
+    private let tickInterval: TimeInterval = 1
+    // A screen that came back empty (everything filtered out) is retried after
+    // this, rather than on the next tick, so a library that keeps coming back
+    // empty doesn't keep the analysis busy.
+    private let emptyScreenRetryDelay: TimeInterval = 5
     // Earliest time the next screen may start being prepared, set when a gallery
-    // is actually presented. `animationTimeInterval` alone only paces when work
-    // *starts*: preparing a screen takes real time, so a tick that lands mid-pass
-    // is dropped by `isSwapping` and the following one fires almost immediately
-    // after the pass ends. The saver then spends nearly all its time preparing
-    // screens rather than resting on one — which is the whole point when it is
-    // installed as a wallpaper and runs for days. Measuring the interval from
-    // presentation makes it a true dwell time.
+    // is actually presented, so the dwell is measured from presentation rather
+    // than from when preparing began. Otherwise the saver would spend nearly all
+    // its time preparing screens rather than resting on one — which is the whole
+    // point when it is installed as a wallpaper and runs for days.
     private var nextSwapAllowedAt: Date = .distantPast
 
     public override init?(frame: NSRect, isPreview: Bool) {
@@ -813,7 +838,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
     private func commonInit() {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        animationTimeInterval = isPreview ? 11 : 14
+        animationTimeInterval = tickInterval
     }
 
     private func buildCatalog() {
@@ -837,6 +862,9 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                 // when the index was ready immediately.
                 let elapsed = self.indexingShownAt.map { Date().timeIntervalSince($0) } ?? 0
                 let remaining = max(0, self.minimumIndexingDuration - elapsed)
+                // Now that there is a timeline, a tick could turn the page too;
+                // hold ticks off so the first screen comes from the call below.
+                self.nextSwapAllowedAt = Date().addingTimeInterval(remaining + self.tickInterval)
                 if remaining > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
                         self?.showNextScreen(animated: false)
@@ -881,6 +909,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                 }
                 self.isSwapping = false
                 guard !screen.items.isEmpty else {
+                    self.nextSwapAllowedAt = Date().addingTimeInterval(self.emptyScreenRetryDelay)
                     return
                 }
                 self.presentScreen(screen, animated: animated)
@@ -900,7 +929,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
             return
         }
         let curtain: TimeInterval = 1.3
-        nextSwapAllowedAt = Date().addingTimeInterval(curtain + animationTimeInterval)
+        nextSwapAllowedAt = Date().addingTimeInterval(curtain + screenDwell)
         currentGallery = nil
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.9
@@ -916,10 +945,10 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
 
     private func presentGallery(items: [TileItem], animated: Bool) {
         // Start the dwell clock from the moment a screen goes up, not from when
-        // work began. Deliberately not set on the paths that bail out before
-        // presenting (no sample, or everything deduped away) so those retry on the
-        // next tick instead of idling for a full interval on a blank screen.
-        nextSwapAllowedAt = Date().addingTimeInterval(animationTimeInterval)
+        // work began. The paths that bail out before presenting (no sample, or
+        // everything filtered away) retry sooner instead of idling for a full
+        // dwell on a blank screen.
+        nextSwapAllowedAt = Date().addingTimeInterval(screenDwell)
         hideIndexingAnimation()
 
         let gallery = makeGallery(items: items)
@@ -1421,7 +1450,7 @@ private final class RecentMonthsStore {
     }
 
     /// Best-effort, and deliberately unthrottled: the file is a few hundred bytes
-    /// and a screen changes at most every `animationTimeInterval`, so writing on
+    /// and a screen changes at most every 14 seconds or so, so writing on
     /// every screen costs nothing measurable and keeps the window exact across a
     /// crash or a hard restart. Failures are ignored — a lost window just means
     /// the old, more repetitive behaviour until it is rebuilt.
@@ -1863,6 +1892,9 @@ private struct PhotoAnalysis {
     /// True when privacy detection ran and found a face or body large enough to
     /// make the photo "about a person".
     let hasProminentPerson: Bool
+    /// True when the photo is blurred throughout or nearly black (see
+    /// `blurryQualityScore`).
+    let isBlurry: Bool
 }
 
 private final class CachedAnalysis {
@@ -1896,10 +1928,10 @@ private let analysisCache: NSCache<NSString, CachedAnalysis> = {
 /// print plus object overhead.
 private let analysisCacheEntryCost = 768 * MemoryLayout<Float>.size + 1024
 
-/// Decodes the image once (a small thumbnail) and runs the Vision requests it
-/// needs in a single pass. The feature print is always computed; face and body
-/// detection only run when `detectPeople` is set, so default behaviour keeps the
-/// exact same cost. Distances between feature prints reflect how alike the
+/// Decodes a small thumbnail and runs the Vision requests it needs in a single
+/// pass, then checks for blur on a larger one (see `isBlurry`). The feature print
+/// is always computed; face and body detection only run when `detectPeople` is
+/// set. Distances between feature prints reflect how alike the
 /// scenes/subjects look (not just composition), so frames from the same shoot
 /// land close together. Results are memoised in `analysisCache`.
 private func analyzePhoto(at url: URL, detectPeople: Bool) -> PhotoAnalysis {
@@ -1929,7 +1961,7 @@ private func analyzePhoto(at url: URL, detectPeople: Bool) -> PhotoAnalysis {
               kCGImageSourceThumbnailMaxPixelSize: 360,
               kCGImageSourceShouldCache: false
           ] as CFDictionary) else {
-        return remember(PhotoAnalysis(featurePrint: nil, hasProminentPerson: false))
+        return remember(PhotoAnalysis(featurePrint: nil, hasProminentPerson: false, isBlurry: false))
     }
 
     let printRequest = VNGenerateImageFeaturePrintRequest()
@@ -1954,8 +1986,91 @@ private func analyzePhoto(at url: URL, detectPeople: Bool) -> PhotoAnalysis {
 
     return remember(PhotoAnalysis(
         featurePrint: printRequest.results?.first as? VNFeaturePrintObservation,
-        hasProminentPerson: prominent
+        hasProminentPerson: prominent,
+        isBlurry: isBlurry(source)
     ))
+}
+
+/// Whether a photo is too blurred, or too dark, to show: Vision's quality model
+/// rates it poorly and no part of it is sharp. See `blurryQualityScore`.
+///
+/// This decodes its own, larger thumbnail rather than reuse the one feature prints
+/// are made from. Prints are sensitive to the input size (the same photo at 360 and
+/// 640 pixels is ~0.5 apart, against look-alike thresholds of 0.75–0.86), and blur
+/// needs the extra pixels to show.
+private func isBlurry(_ source: CGImageSource) -> Bool {
+    guard #available(macOS 15.0, *),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+              kCGImageSourceCreateThumbnailFromImageAlways: true,
+              kCGImageSourceThumbnailMaxPixelSize: blurAnalysisLongSide,
+              kCGImageSourceShouldCache: false
+          ] as CFDictionary) else {
+        return false
+    }
+    let quality = VNCalculateImageAestheticsScoresRequest()
+    try? VNImageRequestHandler(cgImage: image, options: [:]).perform([quality])
+    guard let score = quality.results?.first?.overallScore, score < blurryQualityScore else {
+        return false
+    }
+    return sharpestRegion(of: image) < blurrySharpness
+}
+
+/// How sharp the sharpest part of `image` is: the largest variance of the
+/// Laplacian over a `sharpnessGrid` × `sharpnessGrid` grid of tiles, on 8-bit
+/// luma. A photo with one thing in focus scores as high as one sharp throughout.
+private func sharpestRegion(of image: CGImage) -> Float {
+    let width = image.width
+    let height = image.height
+    var luma = [UInt8](repeating: 0, count: width * height)
+    let drawn = luma.withUnsafeMutableBytes { pixels -> Bool in
+        guard let context = CGContext(
+            data: pixels.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return false
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    // Unmeasurable counts as sharp, so a photo is never skipped for it.
+    guard drawn else {
+        return .infinity
+    }
+
+    var sharpest: Float = 0
+    for row in 0..<sharpnessGrid {
+        for column in 0..<sharpnessGrid {
+            // The Laplacian needs a neighbour on every side, so the outermost
+            // pixels are left out.
+            let top = max(row * height / sharpnessGrid, 1)
+            let bottom = min((row + 1) * height / sharpnessGrid, height - 1)
+            let left = max(column * width / sharpnessGrid, 1)
+            let right = min((column + 1) * width / sharpnessGrid, width - 1)
+            guard top < bottom, left < right else {
+                continue
+            }
+            var sum: Float = 0
+            var squares: Float = 0
+            for y in top..<bottom {
+                for x in left..<right {
+                    let i = y * width + x
+                    let laplacian = Float(luma[i - width]) + Float(luma[i + width])
+                        + Float(luma[i - 1]) + Float(luma[i + 1]) - 4 * Float(luma[i])
+                    sum += laplacian
+                    squares += laplacian * laplacian
+                }
+            }
+            let count = Float((bottom - top) * (right - left))
+            let mean = sum / count
+            sharpest = max(sharpest, squares / count - mean * mean)
+        }
+    }
+    return sharpest
 }
 
 /// A kept photo's feature print and capture time, for comparing later photos to.
@@ -1976,11 +2091,12 @@ private struct Deduplicated {
 /// of the same moment among `seen`, the previous screen's (most of which were
 /// never shown, so nothing else of theirs counts) — preserving order, so a burst
 /// or a run of look-alikes is represented by its first frame. Photos of the same
-/// moment (see `sameMomentSeconds`) need to look less alike to count. With `hidePeople`, also
-/// drops any photo that prominently features a person (privacy mode). Items whose
-/// feature print can't be computed are always kept rather than risk discarding
-/// something we couldn't compare — but a confirmed prominent person is always
-/// dropped. Vision requests run here, on the background queue that calls this,
+/// moment (see `sameMomentSeconds`) need to look less alike to count. Also drops
+/// blurred photos (see `blurryQualityScore`), so of a burst whose first frame
+/// is shaken the first sharp one is kept, and with `hidePeople`, any photo that
+/// prominently features a person (privacy mode). Items whose feature print can't
+/// be computed are always kept rather than risk discarding something we couldn't
+/// compare — but a confirmed blurred photo or prominent person is always dropped. Vision requests run here, on the background queue that calls this,
 /// and never escape — so `TileItem` stays cheap and `Sendable`.
 ///
 /// Stops as soon as `limit` tiles survive: `items` is a deliberately oversized
@@ -2027,7 +2143,7 @@ private func deduplicateByLook(
         }
         result.consumed += 1
         let analysis = analyzePhoto(at: item.url, detectPeople: hidePeople)
-        if hidePeople && analysis.hasProminentPerson {
+        if analysis.isBlurry || (hidePeople && analysis.hasProminentPerson) {
             continue
         }
         guard let print = analysis.featurePrint else {

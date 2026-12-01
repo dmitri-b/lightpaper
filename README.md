@@ -2,7 +2,7 @@
 
 Photographers often have tens or hundreds of thousands of photos sitting unused in Lightroom. Lightpaper turns your local Lightroom cache into a macOS wallpaper and screen saver, so those photos keep resurfacing for you, your family, and friends.
 
-Lightpaper tells your library as stories. Each story opens on a random month and moves forward through your photos in the order you took them. The screen shows a full-screen mosaic of about ten photos, changing every 14 seconds, with no text over them. Photos read left to right and top to bottom in capture order, and look-alike frames of the same moment are shown once. At a natural pause, such as the end of a trip, the screen fades briefly to black and the next story begins in another year. If the screen saver starts again within half an hour, the story carries on where it left off.
+Lightpaper tells your library as stories. Each story opens on a random month and moves forward through your photos in the order you took them. The screen shows a full-screen mosaic of about ten photos, changing about every 15 seconds, with no text over them. Photos read left to right and top to bottom in capture order, and look-alike frames of the same moment are shown once. At a natural pause, such as the end of a trip, the screen fades briefly to black and the next story begins in another year. If the screen saver starts again within half an hour, the story carries on where it left off.
 
 Lightpaper only reads files already cached on your Mac. It does not contact Adobe, sign in to your account, or connect to remote Adobe storage.
 
@@ -57,6 +57,7 @@ A story is a walk through your library in the order you took the photos.
 - **Where it starts.** At the first photo of a random month. Months that recent stories already passed through are skipped, and so is the year the last story ended in.
 - **Each screen.** The next stretch of photos, in capture order. Lightpaper looks at up to 30 distinct photos and shows the ten or so that fit the mosaic with the least cropping, so not every photo appears. Each row is later than the one above it and reads left to right.
 - **Look-alikes.** Near-identical frames are shown once. Shots taken within ten minutes of each other are thinned harder, so a burst, or a colour and a black-and-white edit of the same frame, appears only once.
+- **Blurry shots.** Photos that are blurred all over, from camera shake, a missed focus or a subject that moved, are skipped, and so are frames that came out nearly black. A portrait with a sharp face against a soft background is kept. This needs macOS Sequoia or later.
 - **Pages.** A screen stops early at a gap of more than three days once it has enough photos, so a trip doesn't share a screen with whatever came weeks later.
 - **The end.** After about three minutes (12 screens), a story ends at the next gap of a week or more, such as the end of a trip. The longer a story runs, the shorter the gap it waits for, so even a busy stretch ends within about 15 minutes, at an overnight gap rather than mid-afternoon. A story also ends when it reaches your newest photos.
 - **Between stories.** The screen fades briefly to black, and the next story begins somewhere else in your library.
