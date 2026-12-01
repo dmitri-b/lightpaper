@@ -23,10 +23,12 @@ cask "lightpaper" do
 
   # macOS caches the loaded screen saver bundle, so after an in-place upgrade
   # the old version keeps activating on idle until these agents are bounced.
-  # Both relaunch on demand, so killing them is harmless.
+  # Both relaunch on demand, so killing them is harmless. Either may not be
+  # running (legacyScreenSaver only is while the saver or its wallpaper is up),
+  # and killall then fails, so a failure mustn't fail the install.
   postflight do
-    system_command "/usr/bin/killall", args: ["legacyScreenSaver"], sudo: false
-    system_command "/usr/bin/killall", args: ["WallpaperAgent"],    sudo: false
+    system_command "/usr/bin/killall", args: ["legacyScreenSaver"], sudo: false, must_succeed: false, print_stderr: false
+    system_command "/usr/bin/killall", args: ["WallpaperAgent"],    sudo: false, must_succeed: false, print_stderr: false
   end
 
   caveats <<~EOS
