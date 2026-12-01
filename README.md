@@ -7,6 +7,13 @@ screen saver, so those photos keep resurfacing for you, your family, and friends
 Lightpaper only reads local cached Lightroom Desktop files. It does not contact
 Adobe, sign in to your account, or communicate with remote Adobe storage.
 
+It tells your library as stories. Each one opens on a month picked at random and
+moves forward through your photos in the order you took them: a mosaic of about
+ten photos per screen, reading left to right and top to bottom in capture order,
+with no text over the photos. Look-alike frames of the same moment are shown once. A story ends at a natural pause, such
+as the end of a trip, and the next one begins in another year. When the saver
+wakes within half an hour, the story carries on where it left off.
+
 ## Install
 
 No toolchain required — both options install a prebuilt universal `.saver` from

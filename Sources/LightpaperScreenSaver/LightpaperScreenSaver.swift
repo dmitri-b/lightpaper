@@ -18,6 +18,9 @@ private struct TileItem: Sendable {
     let url: URL
     let pixelWidth: Int
     let pixelHeight: Int
+    /// Capture time as `yyyyMMddHHmmss` (see `PhotoTimeline.times`); nil for photos
+    /// drawn from the whole-library fallback pool, which has no dates.
+    var captured: Int64? = nil
 }
 
 private final class CachedCGImage {
@@ -43,37 +46,61 @@ private let previewImageLimit = 500
 // Admits 640px renditions while still excluding the tiny 320px thumbnails.
 private let minimumTileLongEdge = 560
 
-// Upper bound on photos sampled for one screen. Tiles are capped to native
-// resolution (never upscaled), so a dense screen of small previews can need
-// ~100; the layout uses only as many as it takes to fill the screen and ignores
-// the rest.
+// Photos sampled for one screen when there is no dated catalog and screens are
+// drawn from the whole library at random.
 private let photosPerScreen = 140
-// Sample extra photos from the chosen month so that, after near-duplicate
-// removal culls the burst frames and look-alikes a single month naturally has,
-// there are still enough left to fill the screen from that one month. The layout
-// uses only what it needs and ignores the surplus.
+// The most photos of the timeline one screen walks through. A screen normally
+// stops much sooner, once `keptTilesPerScreen` distinct photos have turned up;
+// this bound only matters in a long burst of near-identical frames, which a
+// screen then steps over in one go rather than stalling on.
 private let sampleCandidateLimit = 240
 
-// How many tiles `deduplicateByLook` keeps before it stops analysing. The layout
-// places only ~10 per screen, but it picks them from this whole buffer — the more
-// photos it can choose from, the more exactly each row's photos fill the screen
-// width. Analysis is by far the most expensive thing the saver does, at ~130ms
-// of Vision work per photo, so walking the whole `sampleCandidateLimit` buffer
-// (~30s per screen) is not worth it; this bound gives the layout ample choice
-// while cutting most of that cost.
-private let keptTilesPerScreen = 60
+// How many distinct photos (after near-duplicate removal) one screen of the story
+// covers at most; the layout shows about `preferredPhotosPerScreen` of them, spread
+// across the stretch, and the next screen carries on right after it. So this sets
+// the pace of the story: on a real library a screen covers a day or a few of a
+// trip, a busy day takes a few screens, and a quiet season is summarised in one.
+// It is also the layout's choice — every row is filled from its own slice of
+// these — so fewer would mean more cropping, and more would skip ever larger parts
+// of the story (30 → 60 gains under one point of layout score while halving the
+// share of the story shown). Vision analysis, the most expensive thing the saver
+// does, walks only as far as it takes to find these.
+private let keptTilesPerScreen = 30
 
-// How many recently shown months to remember and refuse to show again. Months are
-// picked uniformly at random, so remembering only the previous one leaves the
-// birthday problem to run its course: with ~138 months there is a 50% chance of
-// repeating a month within 15 screens (~4 minutes), and a 30-minute idle spends
-// ~44 of its 128 screens on months it has already shown. Because a screen places
-// only ~9 tiles, a repeated month is often a near-identical screen — the small
-// months (15 of them hold under 10 photos) simply replay in full. A window of
-// this size pushes the earliest possible repeat out to ~40 screens (~10 minutes)
-// and, being persisted, survives the view churn and process restarts that used to
-// reset the one-month memory constantly.
+// How many recently told months to remember, so a new story doesn't start where
+// one has just been. Every month a story passes through is recorded, and a new
+// story starts in a month picked at random from the rest; persisted, so it
+// survives the view churn and process restarts of the screen-saver host.
 private let recentMonthMemory = 40
+
+// A story the saver was telling is picked up where it left off when the saver
+// comes back within this long — a display waking, the host recreating its views,
+// a second display joining — so the timeline carries on. After a longer break the
+// next session tells a new story from a new random month.
+private let storyResumeWindow: TimeInterval = 30 * 60
+
+// A story ends at a natural pause: once it has run for `storyMinimumScreens`
+// screens (~3 minutes), at the first gap in the photos of at least
+// `storyBreakGap` — the end of a trip, a quiet spell — and the next story begins
+// in another year. The gap it waits for halves with every `storyBreakHalving`
+// further screens, so a story through a busy stretch still ends within ~15
+// minutes, at a night's pause rather than mid-afternoon. Bounded stories also keep
+// every year in rotation: an open-ended story always runs on into the recent
+// years, which would then fill most of the screen time.
+private let storyMinimumScreens = 12
+private let storyBreakGap: Int64 = 7 * 86_400
+private let storyBreakHalving = 6.0
+
+// A screen is a page of the story, and a page ends at a pause of more than
+// `pageBreakGap` in the photos once it has `pageMinimumPhotos` distinct photos to
+// lay out — so a trip doesn't share a page with whatever came weeks later, while
+// the sparse photos of a quiet season still do.
+private let pageBreakGap: Int64 = 3 * 86_400
+private let pageMinimumPhotos = 16
+// The last page of a story stops at the pause that ends it once it has this many
+// photos — about a screen's worth; with fewer, the story reads on past that pause.
+private let lastPageMinimumPhotos = 10
+
 // Only previews whose long edge is at least this many pixels are eligible, so
 // enlarged mosaic tiles stay reasonably crisp. 640 covers most months.
 private let minimumRenditionLongSide = 640.0
@@ -93,6 +120,21 @@ private let minimumRenditionLongSide = 640.0
 // different shots of a place or person. Higher = more aggressive removal.
 private let nearDuplicateFeaturePrintDistance: Float = 0.75
 
+// Two photos taken within `sameMomentSeconds` of each other are the same moment,
+// and a story shows a moment once, so between them a looser distance counts as a
+// look-alike. In capture order such pairs land side by side, where random sampling
+// used to scatter them. On real story screens, shots minutes apart at 0.79–0.86
+// were the same scene from a step to the side — the same lantern, the same house,
+// a colour and a black-and-white edit of one frame — while from ~0.87 up they were
+// an establishing shot and its detail, or a different subject: the pairs a story
+// wants.
+private let sameMomentSeconds: Int64 = 10 * 60
+private let sameMomentFeaturePrintDistance: Float = 0.86
+// More photos than this sharing one capture time, to the second, aren't a burst
+// (30 fps for a whole second) but a batch given one date, so they aren't treated
+// as one moment.
+private let maxBurstPhotos = 30
+
 // Privacy mode: a photo counts as "about a person" when a detected face or body
 // box is at least this tall relative to the frame, so headshots and posed shots
 // are dropped while scenery with a small, distant bystander is kept. Faces are
@@ -110,16 +152,19 @@ private let minimumProminentBodyHeightFraction: CGFloat = 0.45
 // to this. So a month of portraits gets taller rows than a month of landscapes.
 private let preferredPhotosPerScreen: CGFloat = 10
 
-// How many upcoming photos `fitRow` considers when picking the set that fills a
-// row (the whole de-duplicated buffer), and the most it will put in one row.
-// Choosing from many photos lets each row be built from ones whose combined
-// aspect ratio matches the row almost exactly, so rows fill the screen width at
-// the target height with next to no cropping.
+// How much of the timeline one screen lays out (the whole de-duplicated buffer),
+// and the most photos `fitRow` will put in one row. Each row picks from its own
+// slice of this, so it is built from photos whose combined aspect ratio matches
+// the row almost exactly and fills the screen width with next to no cropping.
 private let rowLookahead = keptTilesPerScreen
 private let maxPhotosPerRow = 7
 
 private final class LightpaperTiledView: NSView {
+    /// In display order once laid out: the shown photos first, matching `tileFrames`.
     private var items: [TileItem]
+    /// The same photos in capture order, which every layout is composed from — so a
+    /// relayout (a new size or scale) reads in capture order too.
+    private var timeline: [TileItem]
     private var tileFrames: [NSRect] = []
     private var laidOutWidth: CGFloat = 0
     private var laidOutViewportHeight: CGFloat = 0
@@ -133,6 +178,7 @@ private final class LightpaperTiledView: NSView {
 
     init(items: [TileItem]) {
         self.items = items
+        self.timeline = items
         super.init(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000))
         wantsLayer = true
         // Clear (not black) so that during a staggered reveal the previous gallery
@@ -189,6 +235,7 @@ private final class LightpaperTiledView: NSView {
             return
         }
         items.append(contentsOf: newItems)
+        timeline.append(contentsOf: newItems)
         invalidateTileLayout()
         needsLayout = true
         needsDisplay = true
@@ -302,14 +349,16 @@ private final class LightpaperTiledView: NSView {
     }
 
     /// Full-bleed justified mosaic: a whole number of equal-height rows that exactly
-    /// fills the viewport, no gutters. Each row is filled with the photos (from the
-    /// next few in the sample) whose combined aspect ratio best matches the row's,
-    /// so tiles keep their natural shape. The displayed photos are moved to the
-    /// front of `items` in display order, matching `tileFrames`.
+    /// fills the viewport, no gutters. `timeline` is a stretch of the story, and the
+    /// screen reads in capture order — top row first, each row left to right — with
+    /// every row filled from its own consecutive slice of it by the photos whose
+    /// combined aspect ratio best matches the row's, so tiles keep their natural
+    /// shape. `items` becomes the displayed photos in display order, matching
+    /// `tileFrames`, followed by the rest.
     private func updateEditorialLayout(availableWidth: CGFloat, scale: CGFloat) {
         let viewportHeight = viewportHeight()
         frame = NSRect(x: 0, y: 0, width: availableWidth, height: viewportHeight)
-        guard !items.isEmpty else {
+        guard !timeline.isEmpty else {
             rebuildTileLayers()
             return
         }
@@ -318,7 +367,7 @@ private final class LightpaperTiledView: NSView {
         // ≈ r² · W / (H · meanAspect) photos), then compose the screen at that count
         // and its neighbours and keep the one whose actual photo count is closest to
         // the preference — the estimate alone runs high when rows fill with portraits.
-        let lookahead = items.prefix(rowLookahead)
+        let lookahead = timeline.prefix(rowLookahead)
         let meanAspect = lookahead.reduce(0) { $0 + aspect($1) } / CGFloat(lookahead.count)
         let estimate = Int((preferredPhotosPerScreen * viewportHeight * meanAspect / availableWidth).squareRoot().rounded())
         let candidates = (max(1, estimate - 1)...max(1, estimate + 1)).map {
@@ -330,7 +379,7 @@ private final class LightpaperTiledView: NSView {
         } ?? []
         let shown = rows.flatMap { $0 }
         let shownURLs = Set(shown.map(\.url))
-        items = shown + items.filter { !shownURLs.contains($0.url) }
+        items = shown + timeline.filter { !shownURLs.contains($0.url) }
 
         // Each row's natural justified height, scaled together so the rows sum to the
         // viewport exactly. Rows are already near-equal, so the scale (and the crop
@@ -350,27 +399,80 @@ private final class LightpaperTiledView: NSView {
         rebuildTileLayers()
     }
 
-    /// `count` justified rows for a `width`×`height` screen, each filled (in sample
-    /// order) with the photos whose aspect ratios best sum to the row's.
+    /// `count` justified rows for a `width`×`height` screen, reading in capture
+    /// order. The timeline buffer is cut into `count` consecutive stretches, one per
+    /// row, so each row is later than the one above, and each row is filled with the
+    /// photos of its stretch whose aspect ratios best sum to the row's, kept in
+    /// capture order left to right. Where the cuts fall is chosen for the screen as
+    /// a whole: each stretch may run from half to twice an even share of the buffer,
+    /// and the cuts that let every row fill best win. So the screen still spans the
+    /// whole buffer, while a row that would otherwise be stuck with a run of
+    /// portraits can reach a little further for the landscape it needs.
     private func composeRows(count: Int, width: CGFloat, height: CGFloat) -> [[TileItem]] {
         let targetAspect = width / (height / CGFloat(count))
         let perRow = preferredPhotosPerScreen / CGFloat(count)
-        var pool = items
+        let timeline = Array(self.timeline.prefix(rowLookahead))
+        let aspects = timeline.map(aspect)
+        let n = timeline.count
+        let rowCount = min(count, n)
+        guard rowCount > 0 else {
+            return []
+        }
+
+        let share = Double(n) / Double(rowCount)
+        let shortest = max(1, Int((share * 0.5).rounded(.down)))
+        let longest = max(shortest, Int((share * 2).rounded(.up)))
+        // Best fill of each stretch `start..<end`, keyed `start * (n + 1) + end`.
+        // Seams are left out here — they depend on the row above, which isn't
+        // decided yet — and scored when the chosen rows are filled for real below.
+        var fits: [Int: CGFloat] = [:]
+        func fitCost(_ start: Int, _ end: Int) -> CGFloat {
+            let key = start * (n + 1) + end
+            if let cost = fits[key] {
+                return cost
+            }
+            let cost = fitRow(Array(aspects[start..<end]), target: targetAspect, perRow: perRow, avoiding: [], budget: 2_000).cost
+            fits[key] = cost
+            return cost
+        }
+
+        // total[r][end]: least summed cost of `r` rows covering `0..<end`, and where
+        // the last of them starts.
+        var total = [[CGFloat]](repeating: [CGFloat](repeating: .infinity, count: n + 1), count: rowCount + 1)
+        var cut = [[Int]](repeating: [Int](repeating: 0, count: n + 1), count: rowCount + 1)
+        total[0][0] = 0
+        for row in 1...rowCount {
+            for end in 1...n {
+                guard end >= shortest else {
+                    continue
+                }
+                for start in max(0, end - longest)...(end - shortest) where total[row - 1][start] < .infinity {
+                    let value = total[row - 1][start] + fitCost(start, end)
+                    if value < total[row][end] {
+                        total[row][end] = value
+                        cut[row][end] = start
+                    }
+                }
+            }
+        }
+        var bounds = [n]
+        if total[rowCount][n] < .infinity {
+            for row in stride(from: rowCount, to: 0, by: -1) {
+                bounds.insert(cut[row][bounds[0]], at: 0)
+            }
+        } else {
+            bounds = (0...rowCount).map { n * $0 / rowCount }
+        }
+
         var rows: [[TileItem]] = []
         var seams: [CGFloat] = []
-        for _ in 0..<count where !pool.isEmpty {
-            let picked = fitRow(
-                pool.prefix(rowLookahead).map(aspect),
-                target: targetAspect,
-                perRow: perRow,
-                avoiding: seams
-            )
-            let row = arrangeRow(picked.map { pool[$0] }, avoiding: seams)
-            rows.append(row)
-            seams = seamPositions(row.map(aspect))
-            for index in picked.sorted(by: >) {
-                pool.remove(at: index)
-            }
+        for row in 0..<rowCount {
+            let stretch = Array(timeline[bounds[row]..<bounds[row + 1]])
+            // `fitRow` returns ascending indices, which is capture order.
+            let picked = fitRow(stretch.map(aspect), target: targetAspect, perRow: perRow, avoiding: seams)
+                .picked.map { stretch[$0] }
+            rows.append(picked)
+            seams = seamPositions(picked.map(aspect))
         }
         return rows
     }
@@ -382,68 +484,6 @@ private final class LightpaperTiledView: NSView {
         return aspects.dropLast().map { running += $0; return running / total }
     }
 
-    /// The left-to-right order of `row` with the fewest tile edges lining up with
-    /// the row above (`avoiding`), keeping the sample order on ties.
-    private func arrangeRow(_ row: [TileItem], avoiding previousSeams: [CGFloat]) -> [TileItem] {
-        bestArrangement(row.map(aspect), avoiding: previousSeams).order.map { row[$0] }
-    }
-
-    /// The order (as indices into `aspects`) that puts the fewest tile edges within
-    /// reach of `previousSeams`, and that count. The given order is tried first and
-    /// only strictly better ones replace it; orders that differ only by swapping
-    /// photos of the same shape are skipped, since their edges are identical.
-    private func bestArrangement(_ aspects: [CGFloat], avoiding previousSeams: [CGFloat]) -> (order: [Int], aligned: Int) {
-        let identity = Array(aspects.indices)
-        guard !previousSeams.isEmpty, aspects.count > 1 else {
-            return (identity, 0)
-        }
-        let total = aspects.reduce(0, +)
-        func aligned(_ order: [Int]) -> Int {
-            var running: CGFloat = 0
-            var count = 0
-            for index in order.dropLast() {
-                running += aspects[index]
-                let seam = running / total
-                if previousSeams.contains(where: { abs($0 - seam) < 0.04 }) {
-                    count += 1
-                }
-            }
-            return count
-        }
-        var best = (order: identity, aligned: aligned(identity))
-        var order: [Int] = []
-        var used = [Bool](repeating: false, count: aspects.count)
-        // Rows of a few repeated shapes have only a handful of distinct orders, but
-        // seven photos of seven different shapes have 5,040; a fixed cap (every order
-        // of five photos) keeps that bounded — this runs for every candidate row — and
-        // deterministic.
-        var remaining = 120
-        func permute() {
-            guard best.aligned > 0, remaining > 0 else {
-                return
-            }
-            if order.count == aspects.count {
-                remaining -= 1
-                let value = aligned(order)
-                if value < best.aligned {
-                    best = (order, value)
-                }
-                return
-            }
-            var tried: [CGFloat] = []
-            for index in aspects.indices where !used[index] && !tried.contains(aspects[index]) {
-                tried.append(aspects[index])
-                used[index] = true
-                order.append(index)
-                permute()
-                order.removeLast()
-                used[index] = false
-            }
-        }
-        permute()
-        return best
-    }
-
     private func aspect(_ item: TileItem) -> CGFloat {
         CGFloat(item.pixelWidth) / CGFloat(max(item.pixelHeight, 1))
     }
@@ -452,14 +492,21 @@ private final class LightpaperTiledView: NSView {
         (value * scale).rounded() / scale
     }
 
-    /// Indices into `aspects` of the photos (at most `maxPhotosPerRow`) that best fill
-    /// a row of aspect `target`. Mostly that is the aspect sum closest to the target
-    /// (which is what keeps tiles uncropped); as lighter tie-breaks it prefers about
-    /// `perRow` photos and tile edges that — in the set's best arrangement — don't
+    /// Indices (ascending) into `aspects` of the photos (at most `maxPhotosPerRow`)
+    /// that best fill a row of aspect `target`, in the order given. Mostly that is
+    /// the aspect sum closest to the target (which is what keeps tiles uncropped); as
+    /// lighter tie-breaks it prefers about `perRow` photos and tile edges that don't
     /// line up with the row above (`avoiding`), since stacked seams read as a rigid
-    /// grid rather than a mosaic. Depth-first in sample order, replacing the best only
-    /// on strict improvement, so ties keep the earlier — more random — photos.
-    private func fitRow(_ aspects: [CGFloat], target: CGFloat, perRow: CGFloat, avoiding previousSeams: [CGFloat]) -> [Int] {
+    /// grid rather than a mosaic. Depth-first in the given order, replacing the best
+    /// only on strict improvement, so ties keep the earlier photos. Also returns the
+    /// winning cost, so rows can be compared.
+    private func fitRow(
+        _ aspects: [CGFloat],
+        target: CGFloat,
+        perRow: CGFloat,
+        avoiding previousSeams: [CGFloat],
+        budget searchBudget: Int = 20_000
+    ) -> (picked: [Int], cost: CGFloat) {
         var best: [Int] = []
         var bestCost = CGFloat.greatestFiniteMagnitude
         var current: [Int] = []
@@ -468,25 +515,14 @@ private final class LightpaperTiledView: NSView {
         // slim portraits between rows of wide landscapes just to dodge a seam.
         let countWeight: CGFloat = 0.1
 
-        // Full arrangement searches allowed; past this (only reached with many
-        // distinct shapes) seams are scored in sample order, which is cheap.
-        var arrangements = 200
-
         func cost(sum: CGFloat) -> CGFloat {
             var value = abs(sum - target) / target
             value += countWeight * abs(CGFloat(current.count) - perRow) / perRow
             // Only worth checking seams when this subset could still win.
             if !previousSeams.isEmpty, value < bestCost {
-                let shapes = current.map { aspects[$0] }
-                let aligned: Int
-                if arrangements > 0 {
-                    arrangements -= 1
-                    aligned = bestArrangement(shapes, avoiding: previousSeams).aligned
-                } else {
-                    aligned = seamPositions(shapes).filter { seam in
-                        previousSeams.contains { abs($0 - seam) < 0.04 }
-                    }.count
-                }
+                let aligned = seamPositions(current.map { aspects[$0] }).filter { seam in
+                    previousSeams.contains { abs($0 - seam) < 0.04 }
+                }.count
                 value += 0.04 * CGFloat(aligned)
             }
             return value
@@ -498,7 +534,7 @@ private final class LightpaperTiledView: NSView {
         // hundreds of thousands. A fixed budget bounds layout time on the main thread
         // and stays deterministic; by then such a varied pool has long since offered
         // a near-perfect fit.
-        var budget = 20_000
+        var budget = searchBudget
 
         func search(from start: Int, sum: CGFloat) {
             budget -= 1
@@ -536,7 +572,7 @@ private final class LightpaperTiledView: NSView {
         }
 
         search(from: 0, sum: 0)
-        return best
+        return (best, bestCost)
     }
 
     private func appendRow(_ row: [TileItem], y: CGFloat, height: CGFloat, availableWidth: CGFloat, scale: CGFloat) {
@@ -712,7 +748,9 @@ private final class IndexingAnimationView: NSView {
 public final class LightpaperScreenSaverView: ScreenSaverView {
     private var indexingView: IndexingAnimationView?
     private var currentGallery: NSScrollView?
-    private var monthCatalog: MonthCatalog?
+    /// The story `currentGallery` belongs to (`StoryScreen.story`).
+    private var shownStory: Int?
+    private var timeline: PhotoTimeline?
     private var fallbackPool: [URL] = []
     private var isLoading = false
     private var isSwapping = false
@@ -761,7 +799,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
         guard Date() >= nextSwapAllowedAt else {
             return
         }
-        showNextMonth(animated: true)
+        showNextScreen(animated: true)
     }
 
 
@@ -784,7 +822,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let index = CatalogStore.shared.load()
-            let catalog = index.catalog
+            let timeline = index.timeline
             let pool = index.fallbackPool
 
             DispatchQueue.main.async { [weak self] in
@@ -792,7 +830,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                     return
                 }
                 self.isLoading = false
-                self.monthCatalog = catalog
+                self.timeline = timeline
                 self.fallbackPool = pool
 
                 // Hold the indexing/version screen for a readable minimum even
@@ -801,95 +839,79 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                 let remaining = max(0, self.minimumIndexingDuration - elapsed)
                 if remaining > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
-                        self?.showNextMonth(animated: false)
+                        self?.showNextScreen(animated: false)
                     }
                 } else {
-                    self.showNextMonth(animated: false)
+                    self.showNextScreen(animated: false)
                 }
             }
         }
     }
 
-    /// Picks a fresh month at random (different from the one currently shown),
-    /// samples photos from it, and cross-fades them in as the new screen.
-    private func showNextMonth(animated: Bool) {
-        guard !isSwapping else {
+    /// Prepares the next screen of the story — the stretch of the timeline right
+    /// after the one last shown — and cross-fades it in. Without a dated catalog,
+    /// screens are drawn from the whole library at random instead.
+    private func showNextScreen(animated: Bool) {
+        // A stopped view (the host may keep one around) mustn't turn the shared
+        // story's pages for nobody.
+        guard !isSwapping, isAnimating else {
             return
         }
-        let sample = nextSampleURLs()
-        guard !sample.isEmpty else {
+        let timeline = self.timeline
+        let sample = timeline == nil ? Array(fallbackPool.shuffled().prefix(photosPerScreen)) : []
+        guard timeline != nil || !sample.isEmpty else {
             return
         }
         isSwapping = true
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let story = isPreview ? StoryTeller.preview : StoryTeller.shared
+        story.queue.async { [weak self] in
             let hidePeople = hidePeopleEnabled()
-            let items = deduplicateByLook(sample.compactMap(loadTileItem), hidePeople: hidePeople)
+            let screen = if let timeline {
+                story.nextScreen(in: timeline, hidePeople: hidePeople)
+            } else {
+                StoryScreen(
+                    items: deduplicateByLook(sample.compactMap(loadTileItem), hidePeople: hidePeople).kept,
+                    story: nil
+                )
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else {
                     return
                 }
                 self.isSwapping = false
-                guard !items.isEmpty else {
+                guard !screen.items.isEmpty else {
                     return
                 }
-                self.presentGallery(items: items, animated: animated)
+                self.presentScreen(screen, animated: animated)
             }
         }
     }
 
-    private func nextSampleURLs() -> [URL] {
-        guard let catalog = monthCatalog, !catalog.months.isEmpty else {
-            return Array(fallbackPool.shuffled().prefix(photosPerScreen))
+    /// Shows the next screen. One from another story than the one on screen first
+    /// lets the old mosaic fade to black and rests there a moment before the new
+    /// one assembles, so the jump to another year reads as a new chapter rather
+    /// than a glitch in the timeline. No text: the photos say when it is.
+    private func presentScreen(_ screen: StoryScreen, animated: Bool) {
+        let changesStory = screen.story != shownStory
+        shownStory = screen.story
+        guard changesStory, animated, let previous = currentGallery else {
+            presentGallery(items: screen.items, animated: animated)
+            return
         }
-
-        let months = catalog.months
-        // Debug aid: `LIGHTPAPER_FORCE_MONTH=2016-03` pins every screen to one
-        // month so a specific month can be inspected (e.g. de-dup tuning). Falls
-        // back to the normal random pick when unset or the month isn't present.
-        let forcedMonth = ProcessInfo.processInfo.environment["LIGHTPAPER_FORCE_MONTH"]
-            .flatMap { months.contains($0) ? $0 : nil }
-        // A forced month is not recorded: pinning every screen to one month would
-        // otherwise fill the recent-months window with it and throw away the real
-        // history for the next normal run.
-        let month = forcedMonth ?? pickMonth(from: months)
-
-        var result = (catalog.pathsByMonth[month] ?? []).shuffled()
-        // Top the candidate pool up to the full dedup buffer (sampleCandidateLimit),
-        // overrunning into the nearest neighbouring months (closest first). A month
-        // can have enough raw previews yet still dedup down below a screenful when
-        // it is full of look-alikes (e.g. a month of similar landscapes), so we
-        // always pull neighbouring-month variety up to the buffer rather than
-        // stopping at photosPerScreen — otherwise the layout, which only ever
-        // downscales, leaves the bottom of the screen black.
-        if let center = months.firstIndex(of: month) {
-            var step = 1
-            while result.count < sampleCandidateLimit, step < months.count {
-                for neighbor in [center - step, center + step] where neighbor >= 0 && neighbor < months.count {
-                    result.append(contentsOf: (catalog.pathsByMonth[months[neighbor]] ?? []).shuffled())
-                    if result.count >= sampleCandidateLimit {
-                        break
-                    }
-                }
-                step += 1
-            }
+        let curtain: TimeInterval = 1.3
+        nextSwapAllowedAt = Date().addingTimeInterval(curtain + animationTimeInterval)
+        currentGallery = nil
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.9
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            previous.animator().alphaValue = 0
+        } completionHandler: {
+            previous.removeFromSuperview()
         }
-
-        // Promote to URL only here, for the bounded sample that is actually about
-        // to be read — the index itself stays as strings (see `MonthCatalog`).
-        return result.prefix(sampleCandidateLimit).map { URL(fileURLWithPath: $0) }
-    }
-
-    /// Picks a month at random from those not shown recently, and records it as
-    /// shown. Falls back to an unfiltered pick when the window leaves no
-    /// candidates — a one-month library, say — so a screen is always produced.
-    private func pickMonth(from months: [String]) -> String {
-        let store = RecentMonthsStore.shared
-        let excluded = store.recentlyShown(outOf: months.count)
-        let candidates = months.filter { !excluded.contains($0) }
-        let month = candidates.randomElement() ?? months.randomElement() ?? months[0]
-        store.record(month)
-        return month
+        DispatchQueue.main.asyncAfter(deadline: .now() + curtain) { [weak self] in
+            self?.presentGallery(items: screen.items, animated: true)
+        }
     }
 
     private func presentGallery(items: [TileItem], animated: Bool) {
@@ -970,26 +992,74 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
     }
 }
 
-// MARK: - Lightroom catalog (month index)
+// MARK: - Lightroom catalog (timeline)
 
-/// Preview paths grouped by capture month ("YYYY-MM"), read from the Lightroom
-/// catalog. The capture date is not stored in the preview files themselves
-/// (they are hash-named and EXIF-stripped), so it is recovered from the
+/// Every photo with a usable preview, in the order it was taken, read from the
+/// Lightroom catalog. The capture date is not stored in the preview files
+/// themselves (they are hash-named and EXIF-stripped), so it is recovered from the
 /// `Managed Catalog.mcat` SQLite database and joined to on-disk previews via
 /// `previews.db`.
 ///
 /// Paths are held as `String`, not `URL`, and promoted to `URL` only for the
-/// ~240 that are actually sampled for a screen. A Swift `URL` is a cluster of
+/// few hundred that are actually read for a screen. A Swift `URL` is a cluster of
 /// five heap objects here (`URLParseInfo`, `_SwiftURL`, two lock buffers and a
 /// `ResourceInfo`) totalling ~600 bytes against ~200 for the equivalent string,
 /// so at library scale the representation is worth about 3× the whole index.
-private struct MonthCatalog {
+private struct PhotoTimeline {
+    /// Preview paths, oldest first; photos from the same second are ordered by path.
+    let paths: [String]
+    /// When each photo in `paths` was taken, as the number `yyyyMMddHHmmss` in the
+    /// local time of the shot (a zone offset, where Lightroom has one, is ignored):
+    /// it sorts in time order and reads back as a date without any parsing.
+    let times: [Int64]
+    /// The capture months ("YYYY-MM"), oldest first, and the index in `paths` of
+    /// each one's first photo.
     let months: [String]
-    let pathsByMonth: [String: [String]]
+    let monthStarts: [Int]
+
+    init?(entries: [(time: Int64, path: String)]) {
+        guard !entries.isEmpty else {
+            return nil
+        }
+        let sorted = entries.sorted { ($0.time, $0.path) < ($1.time, $1.path) }
+        paths = sorted.map(\.path)
+        times = sorted.map(\.time)
+        var months: [String] = []
+        var starts: [Int] = []
+        var month: Int64 = -1
+        for (index, time) in times.enumerated() where time / 100_000_000 != month {
+            month = time / 100_000_000
+            months.append(monthName(of: time))
+            starts.append(index)
+        }
+        self.months = months
+        monthStarts = starts
+    }
+
+    /// Index of the first photo taken after the one at `time` and `path`, which
+    /// need not still be in the library.
+    func index(after time: Int64, path: String) -> Int {
+        var low = 0
+        var high = paths.count
+        while low < high {
+            let mid = (low + high) / 2
+            if (times[mid], paths[mid]) <= (time, path) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
 }
 
-/// The month index, built at most once per process and shared by every saver
-/// view.
+/// "YYYY-MM" for a `PhotoTimeline.times` value.
+private func monthName(of time: Int64) -> String {
+    let month = time / 100_000_000
+    return String(format: "%04lld-%02lld", month / 100, month % 100)
+}
+
+/// The timeline, built at most once per process and shared by every saver view.
 ///
 /// `legacyScreenSaver` hosts the saver for the whole login session and creates a
 /// fresh view for each display, wake and wallpaper refresh — without reliably
@@ -1006,8 +1076,8 @@ private struct MonthCatalog {
 /// fix; this makes it cheap instead of ruinous.
 private final class CatalogStore {
     struct Index {
-        let catalog: MonthCatalog?
-        /// Whole-library random sampling, populated only when no catalog could be
+        let timeline: PhotoTimeline?
+        /// Whole-library random sampling, populated only when no timeline could be
         /// built or loaded, so the saver still shows something.
         let fallbackPool: [URL]
     }
@@ -1028,24 +1098,23 @@ private final class CatalogStore {
             return index
         }
 
-        var catalog = buildMonthCatalog(
+        var timeline = buildTimeline(
             accounts: findCatalogAccounts(),
             minLongSide: minimumRenditionLongSide
         )
 
-        if let catalog {
-            // Persist the index whenever Lightroom's previews.db is readable,
-            // so we can keep grouping by month later.
-            saveCatalogCache(catalog)
+        if let timeline {
+            // Persist the timeline whenever Lightroom's previews.db is readable,
+            // so the story can still be told while it isn't.
+            saveTimelineCache(timeline)
         } else {
             // previews.db is gone (Lightroom removes it while running). Reuse
-            // the last index we saved so screens stay grouped by month instead
-            // of dropping to random sampling.
-            catalog = loadCatalogCache()
+            // the last timeline we saved.
+            timeline = loadTimelineCache()
         }
 
         var pool: [URL] = []
-        if catalog == nil {
+        if timeline == nil {
             pool = collectCandidateURLs(
                 from: collectSourceDirectories(),
                 limit: defaultImageLimit,
@@ -1053,20 +1122,254 @@ private final class CatalogStore {
             )
         }
 
-        let built = Index(catalog: catalog, fallbackPool: pool)
+        let built = Index(timeline: timeline, fallbackPool: pool)
         index = built
         return built
     }
 }
 
-/// The months shown most recently, so the picker can avoid repeating them.
+/// One screen of the story: its photos in capture order, and which story it
+/// belongs to (`StoryTeller.story`; nil for photos drawn at random). A view
+/// whose next screen belongs to another story than the one it last showed is
+/// changing stories.
+private struct StoryScreen {
+    let items: [TileItem]
+    let story: Int?
+}
+
+/// Tells the library as stories: starting from a month picked at random, each
+/// screen shows the next stretch of photos in the order they were taken, until
+/// the story comes to a natural pause (see `storyMinimumScreens`) or the newest
+/// photo, and a new one begins somewhere else.
+///
+/// Shared by every saver view and persisted, for the same reasons as
+/// `RecentMonthsStore`: the host recreates views on every wake and display change,
+/// and a story that restarted each time would be no story at all. Two displays
+/// tell one story between them, taking turns. All of it runs on `queue`, which
+/// serialises the whole walk — reading, analysing, advancing — so two displays can
+/// never both claim the same stretch.
+private final class StoryTeller {
+    static let shared = StoryTeller(persistent: true)
+    /// For the System Settings thumbnail, which tells its own stories and leaves
+    /// no trace: browsing the settings shouldn't turn the pages of the real one.
+    static let preview = StoryTeller(persistent: false)
+
+    /// Serial: one screen of the story is prepared at a time, whichever view asks.
+    let queue = DispatchQueue(label: "dev.lightpaper.story", qos: .userInitiated)
+    private let persistent: Bool
+
+    private init(persistent: Bool) {
+        self.persistent = persistent
+    }
+
+    /// The last photo the story has covered, when, and how many screens it has
+    /// shown so far.
+    private struct Position: Codable {
+        let time: Int64
+        let path: String
+        let at: Date
+        let screens: Int
+    }
+
+    private var loaded = false
+    private var position: Position?
+    /// Counts the stories begun in this process; see `StoryScreen.story`.
+    private var story = 0
+    /// How the previous screen's photos look, so a screen doesn't open on another
+    /// frame of the moment the one before it ended with.
+    private var previousLooks: [Look] = []
+    private var forcedMonthPending = true
+    private var isForced = false
+
+    /// The next screen of the story — its photos in capture order, de-duplicated
+    /// by look — and advances the story past them.
+    func nextScreen(in timeline: PhotoTimeline, hidePeople: Bool) -> StoryScreen {
+        dispatchPrecondition(condition: .onQueue(queue))
+        loadIfNeeded()
+
+        let start: Int
+        let opensStory: Bool
+        if let forced = forcedStart(in: timeline) {
+            start = forced
+            opensStory = true
+        } else if let next = continuation(in: timeline) {
+            start = next
+            opensStory = false
+        } else {
+            start = beginStory(in: timeline)
+            opensStory = true
+        }
+        if opensStory {
+            story += 1
+            previousLooks = []
+        }
+
+        let screens = (opensStory ? 0 : position?.screens ?? 0) + 1
+        // A stretch that yields nothing to show — previews gone from the cache, or
+        // nothing but portraits in privacy mode — is passed over, a few at most per
+        // screen, so the story moves on instead of stalling there.
+        var from = start
+        var end = start
+        var candidates: [TileItem] = []
+        var timelineIndex: [Int] = []
+        var result = Deduplicated()
+        for _ in 0..<4 {
+            end = min(from + sampleCandidateLimit, timeline.paths.count)
+            candidates = []
+            timelineIndex = []
+            for index in from..<end {
+                guard var item = loadTileItem(url: URL(fileURLWithPath: timeline.paths[index])) else {
+                    continue
+                }
+                item.captured = timeline.times[index]
+                candidates.append(item)
+                timelineIndex.append(index)
+            }
+            result = deduplicateByLook(
+                candidates,
+                hidePeople: hidePeople,
+                against: previousLooks,
+                pageBreaks: true,
+                storyEnd: storyEndPause(afterScreens: screens)
+            )
+            guard result.kept.isEmpty, end < timeline.paths.count else {
+                break
+            }
+            from = end
+        }
+        previousLooks = result.looks
+        // The screen covers everything up to the last photo it looked at, so the
+        // next carries on right after it. If it looked at all of them, that
+        // includes any unreadable ones at the end.
+        let last = result.consumed < candidates.count ? timelineIndex[result.consumed - 1] : end - 1
+        let screen = StoryScreen(items: result.kept, story: story)
+        guard last >= start else {
+            return screen
+        }
+        position = Position(
+            time: timeline.times[last],
+            path: timeline.paths[last],
+            at: Date(),
+            screens: screens
+        )
+        if persistent && !isForced {
+            persist()
+            var months: [String] = []
+            for item in result.kept {
+                if let time = item.captured, months.last != monthName(of: time) {
+                    months.append(monthName(of: time))
+                }
+            }
+            RecentMonthsStore.shared.record(months)
+        }
+        return screen
+    }
+
+    /// Debug aid: `LIGHTPAPER_FORCE_MONTH=2016-03` starts the first story of the
+    /// process at that month, so a specific month can be inspected (e.g. de-dup
+    /// tuning). That story is not recorded, so it doesn't disturb the real story or
+    /// the recent-months history; the stories after it are.
+    private func forcedStart(in timeline: PhotoTimeline) -> Int? {
+        guard forcedMonthPending else {
+            return nil
+        }
+        forcedMonthPending = false
+        guard let forced = ProcessInfo.processInfo.environment["LIGHTPAPER_FORCE_MONTH"],
+              let month = timeline.months.firstIndex(of: forced) else {
+            return nil
+        }
+        isForced = true
+        return timeline.monthStarts[month]
+    }
+
+    /// Where the story goes on from, or nil when it is over: the saver has been
+    /// away too long, the story has reached the newest photos (a few stragglers
+    /// aside), or it has run its course and come to a pause (see
+    /// `storyMinimumScreens`).
+    private func continuation(in timeline: PhotoTimeline) -> Int? {
+        guard let position, isForced || Date().timeIntervalSince(position.at) < storyResumeWindow else {
+            return nil
+        }
+        let next = timeline.index(after: position.time, path: position.path)
+        guard timeline.paths.count - next >= Int(preferredPhotosPerScreen) else {
+            return nil
+        }
+        if let awaited = storyEndPause(afterScreens: position.screens),
+           captureSeconds(timeline.times[next]) - captureSeconds(position.time) >= awaited {
+            return nil
+        }
+        return next
+    }
+
+    /// The pause in the photos at which a story that has shown `screens` screens
+    /// ends: none before `storyMinimumScreens`, then `storyBreakGap`, halving every
+    /// `storyBreakHalving` screens. A screen stops short at such a pause (see
+    /// `deduplicateByLook`), so the story ends there rather than running past it.
+    private func storyEndPause(afterScreens screens: Int) -> Int64? {
+        guard screens >= storyMinimumScreens else {
+            return nil
+        }
+        return Int64(Double(storyBreakGap) * pow(0.5, Double(screens - storyMinimumScreens) / storyBreakHalving))
+    }
+
+    /// The first photo of a month picked at random from those no recent story has
+    /// passed through, in another year than the story just told, and with at least
+    /// a full screen of photos from there to the newest. Each condition is dropped,
+    /// last first, when it leaves no candidates — a small library, say — so a
+    /// story can always begin.
+    private func beginStory(in timeline: PhotoTimeline) -> Int {
+        isForced = false
+        let excluded = RecentMonthsStore.shared.recentlyShown(outOf: timeline.months.count)
+        let endedYear = position.map { $0.time / 10_000_000_000 }
+        let roomy = timeline.months.indices.filter {
+            timeline.paths.count - timeline.monthStarts[$0] >= keptTilesPerScreen
+        }
+        let fresh = roomy.filter { !excluded.contains(timeline.months[$0]) }
+        let elsewhere = fresh.filter { Int64(timeline.months[$0].prefix(4)) != endedYear }
+        let month = elsewhere.randomElement()
+            ?? fresh.randomElement()
+            ?? roomy.randomElement()
+            ?? timeline.months.indices.randomElement()
+            ?? 0
+        return timeline.monthStarts[month]
+    }
+
+    private func loadIfNeeded() {
+        guard !loaded else {
+            return
+        }
+        loaded = true
+        guard persistent, let url = cacheFileURL("story.json"),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        position = try? JSONDecoder().decode(Position.self, from: data)
+    }
+
+    /// Best-effort, like `RecentMonthsStore.persist`: a lost position just means
+    /// the next session begins a new story.
+    private func persist() {
+        guard let url = cacheFileURL("story.json"),
+              let position,
+              let data = try? JSONEncoder().encode(position) else {
+            return
+        }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+/// The months recent stories have passed through, so a new story begins
+/// somewhere else.
 ///
 /// Shared by every saver view for the same reason `CatalogStore` is: the host
 /// creates a view per display, wake and wallpaper refresh, so per-view memory is
-/// wiped constantly and two displays would otherwise be free to land on the same
-/// month at the same moment. One shared window covers both. It is persisted for
-/// the same reason — a memory that resets whenever the process does is no memory
-/// at all for a saver that is restarted several times a day.
+/// wiped constantly. It is persisted for the same reason — a memory that resets
+/// whenever the process does is no memory at all for a saver that is restarted
+/// several times a day.
 ///
 /// Oldest first; only the last `recentMonthMemory` entries are kept.
 private final class RecentMonthsStore {
@@ -1088,13 +1391,16 @@ private final class RecentMonthsStore {
         return Set(recent.suffix(window))
     }
 
-    func record(_ month: String) {
+    func record(_ months: [String]) {
+        guard !months.isEmpty else {
+            return
+        }
         lock.lock()
         defer { lock.unlock() }
         loadIfNeeded()
 
-        recent.removeAll { $0 == month }
-        recent.append(month)
+        recent.removeAll { months.contains($0) }
+        recent.append(contentsOf: months)
         if recent.count > recentMonthMemory {
             recent.removeFirst(recent.count - recentMonthMemory)
         }
@@ -1116,7 +1422,7 @@ private final class RecentMonthsStore {
 
     /// Best-effort, and deliberately unthrottled: the file is a few hundred bytes
     /// and a screen changes at most every `animationTimeInterval`, so writing on
-    /// every pick costs nothing measurable and keeps the window exact across a
+    /// every screen costs nothing measurable and keeps the window exact across a
     /// crash or a hard restart. Failures are ignored — a lost window just means
     /// the old, more repetitive behaviour until it is rebuilt.
     private func persist() {
@@ -1135,11 +1441,16 @@ private final class RecentMonthsStore {
     }
 }
 
-/// On-disk form of `MonthCatalog` so the last good index survives across
+/// On-disk form of `PhotoTimeline`, so the last good timeline survives across
 /// launches — and across periods when Lightroom is running and has removed
-/// `previews.db`. Structurally identical to `MonthCatalog` now that the in-memory
-/// index also holds paths as strings.
-private struct CachedCatalog: Codable {
+/// `previews.db`.
+private struct CachedTimeline: Codable {
+    let paths: [String]
+    let times: [Int64]
+}
+
+/// What versions before the timeline cached: photos by month, without times.
+private struct LegacyMonthCatalog: Codable {
     let months: [String]
     let pathsByMonth: [String: [String]]
 }
@@ -1156,42 +1467,54 @@ private func cacheFileURL(_ name: String) -> URL? {
         .appendingPathComponent(name)
 }
 
-private func catalogCacheURL() -> URL? {
-    cacheFileURL("month-catalog.json")
-}
-
-/// Best-effort: writes the freshly built index to disk so it can be reused while
-/// Lightroom is running. Failures are ignored — the cache is an optimisation.
-private func saveCatalogCache(_ catalog: MonthCatalog) {
-    guard let url = catalogCacheURL() else {
+/// Best-effort: writes the freshly built timeline to disk so it can be reused
+/// while Lightroom is running. Failures are ignored — the cache is an optimisation.
+private func saveTimelineCache(_ timeline: PhotoTimeline) {
+    guard let url = cacheFileURL("timeline.json") else {
         return
     }
-    let payload = CachedCatalog(
-        months: catalog.months,
-        pathsByMonth: catalog.pathsByMonth
-    )
     do {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let data = try JSONEncoder().encode(payload)
+        let data = try JSONEncoder().encode(CachedTimeline(paths: timeline.paths, times: timeline.times))
         try data.write(to: url, options: .atomic)
+        // Superseded.
+        if let legacy = cacheFileURL("month-catalog.json") {
+            try? FileManager.default.removeItem(at: legacy)
+        }
     } catch {
         // Ignore: a missing cache just means we rebuild or fall back next time.
     }
 }
 
-/// Reads the last index we saved. Stale preview paths are harmless — `loadTileItem`
-/// skips any file that no longer exists.
-private func loadCatalogCache() -> MonthCatalog? {
-    guard let url = catalogCacheURL(),
+/// Reads the last timeline we saved. Stale preview paths are harmless —
+/// `loadTileItem` skips any file that no longer exists.
+private func loadTimelineCache() -> PhotoTimeline? {
+    if let url = cacheFileURL("timeline.json"),
+       let data = try? Data(contentsOf: url),
+       let cached = try? JSONDecoder().decode(CachedTimeline.self, from: data),
+       cached.paths.count == cached.times.count {
+        return PhotoTimeline(entries: zip(cached.times, cached.paths).map { (time: $0, path: $1) })
+    }
+
+    // Only a month index from an earlier version: every photo then counts as
+    // taken on "day 0" of its month, so the story still moves forward month by
+    // month.
+    guard let url = cacheFileURL("month-catalog.json"),
           let data = try? Data(contentsOf: url),
-          let payload = try? JSONDecoder().decode(CachedCatalog.self, from: data),
-          !payload.months.isEmpty else {
+          let legacy = try? JSONDecoder().decode(LegacyMonthCatalog.self, from: data) else {
         return nil
     }
-    return MonthCatalog(months: payload.months, pathsByMonth: payload.pathsByMonth)
+    var entries: [(time: Int64, path: String)] = []
+    for (month, paths) in legacy.pathsByMonth {
+        guard let yearMonth = Int64(month.replacingOccurrences(of: "-", with: "")) else {
+            continue
+        }
+        entries.append(contentsOf: paths.map { (time: yearMonth * 100_000_000, path: $0) })
+    }
+    return PhotoTimeline(entries: entries)
 }
 
 /// Account folders that contain both the rendition map and the catalog.
@@ -1229,54 +1552,91 @@ private func openReadOnlyDatabase(_ url: URL) -> OpaquePointer? {
     return db
 }
 
-/// Extracts the capture month ("YYYY-MM") from an asset's MessagePack content
-/// blob. The value is stored as `captureDate` followed by a MessagePack
-/// fixstr (`0xA0...0xBF` length marker) holding an ISO 8601 timestamp.
-private func captureMonth(in bytes: UnsafeRawBufferPointer) -> String? {
+/// When the photo was taken, from an asset's MessagePack content blob, as a
+/// `PhotoTimeline.times` value. It is stored under the key `captureDate` as an
+/// ISO 8601 string — a fixstr (marker `0xA0...0xBF`) for most photos, a str8
+/// (`0xD9` and a length byte) for the longer microsecond-and-offset timestamps of
+/// recent imports.
+private func captureTime(in bytes: UnsafeRawBufferPointer) -> Int64? {
     let key = Array("captureDate".utf8)
     let buffer = bytes.bindMemory(to: UInt8.self)
     let count = buffer.count
     let keyCount = key.count
-    guard count > keyCount + 8 else {
+    guard count > keyCount + 12 else {
         return nil
     }
 
     var i = 0
-    let limit = count - keyCount
+    let limit = count - keyCount - 2
     while i <= limit {
-        if buffer[i] == key[0] {
-            var k = 1
-            while k < keyCount && buffer[i + k] == key[k] {
-                k += 1
-            }
-            if k == keyCount {
-                let marker = buffer[i + keyCount]
-                guard marker >= 0xA0, marker <= 0xBF else {
-                    return nil
-                }
-                let length = Int(marker - 0xA0)
-                let start = i + keyCount + 1
-                guard length >= 7, start + 7 <= count else {
-                    return nil
-                }
-                var chars = [UInt8](repeating: 0, count: 7)
-                for j in 0..<7 {
-                    chars[j] = buffer[start + j]
-                }
-                guard chars[4] == UInt8(ascii: "-"),
-                      let month = String(bytes: chars, encoding: .ascii) else {
-                    return nil
-                }
-                return month
-            }
+        var k = 0
+        while k < keyCount && buffer[i + k] == key[k] {
+            k += 1
         }
-        i += 1
+        guard k == keyCount else {
+            i += 1
+            continue
+        }
+        var start = i + keyCount + 1
+        let length: Int
+        switch buffer[i + keyCount] {
+        case 0xA0...0xBF:
+            length = Int(buffer[i + keyCount] - 0xA0)
+        case 0xD9:
+            length = Int(buffer[start])
+            start += 1
+        default:
+            // The same text somewhere other than this key; keep looking.
+            i += 1
+            continue
+        }
+        // Not a date after all (an empty or malformed value); a later
+        // `captureDate` may still hold one.
+        guard length >= 10, start + length <= count else {
+            i += 1
+            continue
+        }
+
+        func number(_ offset: Int, _ digits: Int) -> Int64? {
+            var value: Int64 = 0
+            for j in offset..<(offset + digits) {
+                let c = buffer[start + j]
+                guard c >= UInt8(ascii: "0"), c <= UInt8(ascii: "9") else {
+                    return nil
+                }
+                value = value * 10 + Int64(c - UInt8(ascii: "0"))
+            }
+            return value
+        }
+        func character(_ offset: Int, in set: String) -> Bool {
+            set.utf8.contains(buffer[start + offset])
+        }
+        // "YYYY-MM-DD", then "THH:MM" and ":SS" when present; a malformed time of
+        // day is left out rather than trusted.
+        guard character(4, in: "-"), character(7, in: "-"),
+              let year = number(0, 4), year > 0,
+              let month = number(5, 2), (1...12).contains(month),
+              let day = number(8, 2), (1...31).contains(day) else {
+            i += 1
+            continue
+        }
+        var time = ((year * 100 + month) * 100 + day) * 1_000_000
+        if length >= 16, character(10, in: "T "), character(13, in: ":"),
+           let hour = number(11, 2), (0...23).contains(hour),
+           let minute = number(14, 2), (0...59).contains(minute) {
+            var second: Int64 = 0
+            if length >= 19, character(16, in: ":"), let parsed = number(17, 2), (0...60).contains(parsed) {
+                second = min(parsed, 59)
+            }
+            time += (hour * 100 + minute) * 100 + second
+        }
+        return time
     }
     return nil
 }
 
-private func buildMonthCatalog(accounts: [URL], minLongSide: Double) -> MonthCatalog? {
-    var pathsByMonth: [String: [String]] = [:]
+private func buildTimeline(accounts: [URL], minLongSide: Double) -> PhotoTimeline? {
+    var entries: [(time: Int64, path: String)] = []
 
     for account in accounts {
         let previewsURL = account.appendingPathComponent("previews.db")
@@ -1313,7 +1673,7 @@ private func buildMonthCatalog(accounts: [URL], minLongSide: Double) -> MonthCat
             continue
         }
 
-        // 2. Capture month per asset, joined to the rendition paths above.
+        // 2. Capture time per asset, joined to the rendition paths above.
         guard let catalogDB = openReadOnlyDatabase(catalogURL) else {
             continue
         }
@@ -1334,22 +1694,17 @@ private func buildMonthCatalog(accounts: [URL], minLongSide: Double) -> MonthCat
                 guard length > 0 else {
                     continue
                 }
-                let month = captureMonth(in: UnsafeRawBufferPointer(start: blob, count: length))
-                guard let month, !month.hasPrefix("0000") else {
+                guard let time = captureTime(in: UnsafeRawBufferPointer(start: blob, count: length)) else {
                     continue
                 }
-                pathsByMonth[month, default: []].append(path)
+                entries.append((time: time, path: path))
             }
         }
         sqlite3_finalize(assetStmt)
         sqlite3_close(catalogDB)
     }
 
-    let months = pathsByMonth.keys.sorted()
-    guard !months.isEmpty else {
-        return nil
-    }
-    return MonthCatalog(months: months, pathsByMonth: pathsByMonth)
+    return PhotoTimeline(entries: entries)
 }
 
 private func defaultLibraryCandidates() -> [URL] {
@@ -1521,15 +1876,12 @@ private final class CachedAnalysis {
 /// Analysis results keyed by preview path. Lightroom's preview files are
 /// content-addressed — hash-named and never rewritten in place — so a path is a
 /// stable key for the analysis of its pixels, with no need to stat for staleness.
-/// This is what makes repeat screens cheap: months are picked at random from a
-/// fixed set and `nextSampleURLs` deliberately overruns into neighbouring months,
-/// so the same photos come back around every few screens and would otherwise pay
-/// full Vision cost each time.
+/// This is what makes repeat screens cheap: a story told again over a stretch it
+/// has covered before, or picked up by another display, finds its photos analysed.
 ///
-/// Sized to cover the library rather than a few recent screens. Months are picked
-/// at random from ~120, so a cache holding only a couple of dozen months' worth is
-/// nearly always cold by the time a month comes round again — the hit rate tracks
-/// what fraction of the library fits, not how recently anything was used. A
+/// Sized to cover the library rather than a few recent screens: stories wander
+/// the whole library, so the hit rate tracks what fraction of it fits, not how
+/// recently anything was used. A
 /// 768-dim print is ~3KB, so a 29,503-preview library is ~90MB if fully resident;
 /// the byte limit caps that at 64MB and `NSCache` sheds entries under memory
 /// pressure regardless. A miss simply costs what it always cost.
@@ -1606,53 +1958,126 @@ private func analyzePhoto(at url: URL, detectPeople: Bool) -> PhotoAnalysis {
     ))
 }
 
-/// Drops tiles that look near-identical to one already kept, preserving order so
-/// the (already shuffled) sample stays varied. With `hidePeople`, also drops any
-/// photo that prominently features a person (privacy mode). Items whose feature
-/// print can't be computed are always kept rather than risk discarding something
-/// we couldn't compare — but a confirmed prominent person is always dropped.
-/// Vision requests run here, on the background queue that calls this, and never
-/// escape — so `TileItem` stays cheap and `Sendable`.
+/// A kept photo's feature print and capture time, for comparing later photos to.
+private struct Look {
+    let print: VNFeaturePrintObservation
+    let captured: Int64?
+}
+
+/// What `deduplicateByLook` kept, how each looks, and how many of the input items
+/// it examined to find them.
+private struct Deduplicated {
+    var kept: [TileItem] = []
+    var looks: [Look] = []
+    var consumed = 0
+}
+
+/// Drops tiles that look near-identical to one already kept — or to another frame
+/// of the same moment among `seen`, the previous screen's (most of which were
+/// never shown, so nothing else of theirs counts) — preserving order, so a burst
+/// or a run of look-alikes is represented by its first frame. Photos of the same
+/// moment (see `sameMomentSeconds`) need to look less alike to count. With `hidePeople`, also
+/// drops any photo that prominently features a person (privacy mode). Items whose
+/// feature print can't be computed are always kept rather than risk discarding
+/// something we couldn't compare — but a confirmed prominent person is always
+/// dropped. Vision requests run here, on the background queue that calls this,
+/// and never escape — so `TileItem` stays cheap and `Sendable`.
 ///
-/// Stops as soon as `limit` tiles survive. `items` is a deliberately oversized
-/// buffer (see `sampleCandidateLimit`) sized for the worst case where a month is
-/// nearly all look-alikes; when it isn't, the tail is surplus the layout would
-/// never place, so analysing it is pure waste. Running short is already handled
-/// downstream — the layout only ever downscales — so a bounded prefix is safe.
+/// Stops as soon as `limit` tiles survive: `items` is a deliberately oversized
+/// buffer (see `sampleCandidateLimit`) sized for the worst case where it is
+/// nearly all look-alikes, and analysing the surplus would be pure waste. With
+/// `pageBreaks`, `items` are in capture order and it also stops at a page break
+/// (see `pageBreakGap`), and at a pause of at least `storyEnd` seconds, which
+/// ends the story (see `lastPageMinimumPhotos`).
 private func deduplicateByLook(
     _ items: [TileItem],
     hidePeople: Bool,
-    limit: Int = keptTilesPerScreen
-) -> [TileItem] {
-    var kept: [TileItem] = []
-    var keptPrints: [VNFeaturePrintObservation] = []
+    limit: Int = keptTilesPerScreen,
+    against seen: [Look] = [],
+    pageBreaks: Bool = false,
+    storyEnd: Int64? = nil
+) -> Deduplicated {
+    var result = Deduplicated()
 
-    for item in items {
-        guard kept.count < limit else {
+    // A capture time shared by more photos than a burst takes — scans, or a batch
+    // given one date in Lightroom — says nothing about the moment.
+    var sharing: [Int64: Int] = [:]
+    for case let time? in items.map(\.captured) {
+        sharing[time, default: 0] += 1
+    }
+    func sameMoment(_ a: Int64?, _ b: Int64?) -> Bool {
+        guard isSameMoment(a, b), let a, let b else {
+            return false
+        }
+        return sharing[a, default: 0] <= maxBurstPhotos && sharing[b, default: 0] <= maxBurstPhotos
+    }
+
+    for (index, item) in items.enumerated() {
+        guard result.kept.count < limit else {
             break
         }
+        if pageBreaks, index > 0, let previous = items[index - 1].captured, let next = item.captured {
+            let pause = captureSeconds(next) - captureSeconds(previous)
+            if result.kept.count >= pageMinimumPhotos && pause > pageBreakGap {
+                break
+            }
+            if let storyEnd, result.kept.count >= lastPageMinimumPhotos && pause >= storyEnd {
+                break
+            }
+        }
+        result.consumed += 1
         let analysis = analyzePhoto(at: item.url, detectPeople: hidePeople)
         if hidePeople && analysis.hasProminentPerson {
             continue
         }
         guard let print = analysis.featurePrint else {
-            kept.append(item)
+            result.kept.append(item)
             continue
         }
-        let isNearDuplicate = keptPrints.contains { existing in
+        func isLookalike(_ existing: Look) -> Bool {
             var distance: Float = 0
-            guard (try? existing.computeDistance(&distance, to: print)) != nil else {
+            guard (try? existing.print.computeDistance(&distance, to: print)) != nil else {
                 return false
             }
-            return distance <= nearDuplicateFeaturePrintDistance
+            return distance <= (sameMoment(existing.captured, item.captured)
+                ? sameMomentFeaturePrintDistance
+                : nearDuplicateFeaturePrintDistance)
         }
-        if !isNearDuplicate {
-            kept.append(item)
-            keptPrints.append(print)
+        let seenBefore = seen.contains { sameMoment($0.captured, item.captured) && isLookalike($0) }
+        if !seenBefore && !result.looks.contains(where: isLookalike) {
+            result.kept.append(item)
+            result.looks.append(Look(print: print, captured: item.captured))
         }
     }
 
-    return kept
+    return result
+}
+
+/// Whether two capture times (`PhotoTimeline.times` values) are within
+/// `sameMomentSeconds` of each other. Unknown times never are, nor are times
+/// without a time of day (month-only, or a bare date read as midnight).
+private func isSameMoment(_ a: Int64?, _ b: Int64?) -> Bool {
+    guard let a, let b,
+          a / 1_000_000 % 100 != 0, b / 1_000_000 % 100 != 0,
+          a % 1_000_000 != 0, b % 1_000_000 != 0 else {
+        return false
+    }
+    return abs(captureSeconds(a) - captureSeconds(b)) <= sameMomentSeconds
+}
+
+/// Seconds since 1970 for a `PhotoTimeline.times` value, taking it as UTC — it is
+/// only used for differences, so the zone doesn't matter. Days from the civil
+/// date as in Howard Hinnant's `days_from_civil`.
+private func captureSeconds(_ time: Int64) -> Int64 {
+    let month = time / 100_000_000 % 100
+    let day = time / 1_000_000 % 100
+    let year = time / 10_000_000_000 - (month <= 2 ? 1 : 0)
+    let era = (year >= 0 ? year : year - 399) / 400
+    let yearOfEra = year - era * 400
+    let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+    let days = era * 146_097 + dayOfEra - 719_468
+    return days * 86_400 + time / 10_000 % 100 * 3_600 + time / 100 % 100 * 60 + time % 100
 }
 
 /// Privacy mode: when on, photos that prominently feature a person are skipped.
