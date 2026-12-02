@@ -14,7 +14,7 @@ cask "lightpaper" do
 
   url "https://github.com/dmitri-b/lightpaper/releases/download/v#{version}/Lightpaper.saver.zip"
   name "Lightpaper"
-  desc "Lightroom cache mosaic macOS screen saver"
+  desc "Lightroom cache mosaic screen saver"
   homepage "https://github.com/dmitri-b/lightpaper"
 
   depends_on macos: :sonoma
@@ -25,15 +25,15 @@ cask "lightpaper" do
   # the old version keeps activating on idle until these agents are bounced.
   # Both relaunch on demand, so killing them is harmless. Either may not be
   # running (legacyScreenSaver only is while the saver or its wallpaper is up),
-  # and killall then fails, so a failure mustn't fail the install.
-  postflight do
-    system_command "/usr/bin/killall", args: ["legacyScreenSaver"], sudo: false, must_succeed: false, print_stderr: false
-    system_command "/usr/bin/killall", args: ["WallpaperAgent"],    sudo: false, must_succeed: false, print_stderr: false
+  # and a missing process mustn't fail the install.
+  postflight_steps do
+    terminate_process "legacyScreenSaver", must_succeed: false
+    terminate_process "WallpaperAgent",    must_succeed: false
   end
 
   caveats <<~EOS
     Lightpaper is not notarized. If macOS blocks it, clear the quarantine flag:
-      xattr -dr com.apple.quarantine "~/Library/Screen Savers/Lightpaper.saver"
+      xattr -dr com.apple.quarantine ~/"Library/Screen Savers/Lightpaper.saver"
 
     Then choose Lightpaper in System Settings > Screen Saver.
 
