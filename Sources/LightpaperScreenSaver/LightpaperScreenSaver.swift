@@ -181,7 +181,8 @@ private struct WallColumn {
 
     /// Composes columns from a stretch of the story, in capture order, about
     /// `target` wide together; with `fill`, at least that wide. The columns are
-    /// spread over the whole stretch when it has photos to spare. `extra` makes
+    /// spread over the whole stretch when it has photos to spare: photos are picked
+    /// at an even stride, the widest that still yields enough of them. `extra` makes
     /// every other column of landscapes one photo taller, so the wall doesn't settle
     /// into a grid; it carries over from one screen to the next.
     static func compose(
@@ -192,13 +193,26 @@ private struct WallColumn {
         fill: Bool,
         extra: inout Bool
     ) -> [WallColumn] {
+        guard !items.isEmpty else {
+            return []
+        }
         let startExtra = extra
-        var columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, spread: true, extra: &extra)
-        var width = columns.reduce(0) { $0 + $1.width }
-        if width < target * (fill ? 1 : 0.6) {
+        // About how many photos it takes, going by their average shape.
+        let widest = widestColumn(viewport)
+        let meanAspect = items.reduce(0) { $0 + $1.aspect } / CGFloat(items.count)
+        let stacked = max((viewport.height * meanAspect / max(widest, 1)).rounded(.up), 1)
+        let needed = target / max(viewport.height * meanAspect / stacked, 1) * stacked
+        var stride = max(CGFloat(items.count) / max(needed, 1), 1)
+        var columns: [WallColumn] = []
+        var width: CGFloat = 0
+        while true {
             extra = startExtra
-            columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, spread: false, extra: &extra)
+            columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, stride: stride, extra: &extra)
             width = columns.reduce(0) { $0 + $1.width }
+            if width >= target * (fill ? 1 : 0.6) || stride <= 1 {
+                break
+            }
+            stride = max(stride * 0.8, 1)
         }
         // Too few photos for the screen: widen the columns, which crops, rather than
         // leave part of it black.
@@ -216,21 +230,23 @@ private struct WallColumn {
         scale: CGFloat,
         target: CGFloat,
         fill: Bool,
-        spread: Bool,
+        stride: CGFloat,
         extra: inout Bool
     ) -> [WallColumn] {
-        let widest = min(viewport.width * columnMaxWidth, viewport.height * columnMaxAspect)
+        let widest = widestColumn(viewport)
         var columns: [WallColumn] = []
         var total: CGFloat = 0
+        // The next photo to pick: `stride` on from the last one, on average.
         var cursor = 0
+        var due: CGFloat = 0
+        func advance(past index: Int) {
+            due = max(due + stride, CGFloat(index + 1))
+            cursor = max(index + 1, Int(due))
+        }
         while cursor < items.count, total < target {
-            if spread {
-                // Stops short of the end, so the last column has photos to stack.
-                cursor = max(cursor, min(items.count - 3, Int(CGFloat(items.count) * total / target)))
-            }
             let portrait = items[cursor].aspect < 1
             var picked = [items[cursor]]
-            cursor += 1
+            advance(past: cursor)
             // Adds the next photo, preferring one of the same orientation close by:
             // a portrait among landscapes would take most of the column.
             func addNext() -> Bool {
@@ -240,7 +256,7 @@ private struct WallColumn {
                 let nearby = cursor..<min(cursor + 6, items.count)
                 let next = nearby.first { (items[$0].aspect < 1) == portrait } ?? cursor
                 picked.append(items[next])
-                cursor = next + 1
+                advance(past: next)
                 return true
             }
 
@@ -275,6 +291,10 @@ private struct WallColumn {
             }
         }
         return columns
+    }
+
+    private static func widestColumn(_ viewport: CGSize) -> CGFloat {
+        min(viewport.width * columnMaxWidth, viewport.height * columnMaxAspect)
     }
 
     /// The width at which these photos, uncropped, stack to `height`.
@@ -325,6 +345,7 @@ private final class LightpaperWallView: NSView {
     private var shownItems: [TileItem] = []
     private var laidOutSize: CGSize = .zero
     private var laidOutScale: CGFloat = 0
+    private var rebuilds = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -351,6 +372,11 @@ private final class LightpaperWallView: NSView {
         }
     }
 
+    /// The photos on the wall, which the next screen will join.
+    var urls: Set<URL> {
+        Set(columns.flatMap { $0.tiles.map(\.item.url) })
+    }
+
     override func layout() {
         super.layout()
         relayoutIfNeeded()
@@ -363,12 +389,25 @@ private final class LightpaperWallView: NSView {
 
     /// A display that changed size or scale gets the screen it is on composed anew.
     private func relayoutIfNeeded() {
-        guard !shownItems.isEmpty, bounds.size != laidOutSize || scale != laidOutScale else {
+        guard !columns.isEmpty, bounds.size != laidOutSize || scale != laidOutScale else {
             return
         }
-        let page = compose(shownItems, opening: true)
-        decode(page) {}
-        open(page)
+        rebuild(shownItems)
+    }
+
+    /// Composes a screen for the display as it is now and swaps it in once its photos
+    /// are decoded; what is up stays until then. Only the latest rebuild counts.
+    private func rebuild(_ items: [TileItem]) {
+        let page = compose(items, opening: true)
+        rebuilds += 1
+        let rebuild = rebuilds
+        decode(page) { [weak self] in
+            guard let self, rebuild == self.rebuilds else {
+                return
+            }
+            self.open(page)
+            self.needsLayout = true
+        }
     }
 
     // MARK: Screens
@@ -385,7 +424,7 @@ private final class LightpaperWallView: NSView {
     }
 
     /// Puts a screen up at once, as the start of a new wall.
-    func open(_ page: Page) {
+    private func open(_ page: Page) {
         withoutActions {
             strip.removeAllAnimations()
             columns.forEach { $0.layer.removeFromSuperlayer() }
@@ -401,13 +440,13 @@ private final class LightpaperWallView: NSView {
     /// the wall creeps on until the next move, `rest` seconds from now. The first
     /// screen of a wall comes in from the right.
     func glide(to page: Page, rest: CFTimeInterval) {
-        // The display changed while the photos were decoding.
-        guard page.size == bounds.size, page.scale == scale else {
-            let page = compose(page.items, opening: true)
-            decode(page) {}
-            open(page)
+        // The display changed while the photos were decoding, or just before.
+        guard page.size == bounds.size, page.scale == scale,
+              columns.isEmpty || (laidOutSize == page.size && laidOutScale == page.scale) else {
+            rebuild(page.items)
             return
         }
+        rebuilds += 1
         let reduceMotion = prefersReducedMotion()
         let width = bounds.width
         let isFirst = columns.isEmpty
@@ -446,6 +485,8 @@ private final class LightpaperWallView: NSView {
             drift.toValue = -rested
             drift.duration = rest
             drift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            // Too slow to need more, and it runs for as long as the saver is up.
+            drift.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
             strip.add(drift, forKey: "drift")
 
             let travel = offset - previousOffset
@@ -863,7 +904,14 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
             return
         }
         let timeline = self.timeline
-        let sample = timeline == nil ? Array(fallbackPool.shuffled().prefix(photosPerScreen)) : []
+        let onWall = wall?.urls ?? []
+        var sample: [URL] = []
+        if timeline == nil {
+            // Not a photo that is up already, unless there are hardly any others.
+            let others = fallbackPool.filter { !onWall.contains($0) }
+            let pool = others.count >= minimumPhotosToContinue ? others : fallbackPool
+            sample = Array(pool.shuffled().prefix(photosPerScreen))
+        }
         guard timeline != nil || !sample.isEmpty else {
             return
         }
@@ -873,7 +921,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
         story.queue.async { [weak self] in
             let hidePeople = hidePeopleEnabled()
             let screen = if let timeline {
-                story.nextScreen(in: timeline, hidePeople: hidePeople)
+                story.nextScreen(in: timeline, hidePeople: hidePeople, onWall: onWall)
             } else {
                 StoryScreen(
                     items: deduplicateByLook(sample.compactMap(loadTileItem), hidePeople: hidePeople).kept,
@@ -1155,14 +1203,16 @@ private final class StoryTeller {
     /// Counts the stories begun in this process; see `StoryScreen.story`.
     private var story = 0
     /// How the previous screen's photos look, so a screen doesn't open on another
-    /// frame of the moment the one before it ended with.
-    private var previousLooks: [Look] = []
+    /// frame of the moment the one before it ended with. The last few screens', oldest
+    /// first: with several displays, what is on one's wall is from an earlier one.
+    private var recentLooks: [[Look]] = []
     private var forcedMonthPending = true
     private var isForced = false
 
     /// The next screen of the story — its photos in capture order, de-duplicated
-    /// by look — and advances the story past them.
-    func nextScreen(in timeline: PhotoTimeline, hidePeople: Bool) -> StoryScreen {
+    /// by look, also against the photos `onWall` that they will join — and advances
+    /// the story past them.
+    func nextScreen(in timeline: PhotoTimeline, hidePeople: Bool, onWall: Set<URL>) -> StoryScreen {
         dispatchPrecondition(condition: .onQueue(queue))
         loadIfNeeded()
 
@@ -1180,7 +1230,7 @@ private final class StoryTeller {
         }
         if opensStory {
             story += 1
-            previousLooks = []
+            recentLooks = []
         }
 
         let screens = (opensStory ? 0 : position?.screens ?? 0) + 1
@@ -1207,7 +1257,8 @@ private final class StoryTeller {
             result = deduplicateByLook(
                 candidates,
                 hidePeople: hidePeople,
-                against: previousLooks,
+                against: recentLooks.last ?? [],
+                onWall: recentLooks.joined().filter { onWall.contains($0.url) },
                 pageBreaks: true,
                 storyEnd: storyEndPause(afterScreens: screens)
             )
@@ -1216,7 +1267,7 @@ private final class StoryTeller {
             }
             from = end
         }
-        previousLooks = result.looks
+        recentLooks = (recentLooks + [result.looks]).suffix(8)
         // The screen covers everything up to the last photo it looked at, so the
         // next carries on right after it. If it looked at all of them, that
         // includes any unreadable ones at the end.
@@ -2027,6 +2078,7 @@ private func sharpestRegion(of image: CGImage) -> Float {
 private struct Look {
     let print: VNFeaturePrintObservation
     let captured: Int64?
+    let url: URL
 }
 
 /// What `deduplicateByLook` kept, how each looks, and how many of the input items
@@ -2039,7 +2091,8 @@ private struct Deduplicated {
 
 /// Drops tiles that look near-identical to one already kept — or to another frame
 /// of the same moment among `seen`, the previous screen's (most of which were
-/// never shown, so nothing else of theirs counts) — preserving order, so a burst
+/// never shown, so nothing else of theirs counts), or to any photo still
+/// `onWall` — preserving order, so a burst
 /// or a run of look-alikes is represented by its first frame. Photos of the same
 /// moment (see `sameMomentSeconds`) need to look less alike to count. Also drops
 /// blurred photos (see `blurryQualityScore`), so of a burst whose first frame
@@ -2060,6 +2113,7 @@ private func deduplicateByLook(
     hidePeople: Bool,
     limit: Int = keptTilesPerScreen,
     against seen: [Look] = [],
+    onWall: [Look] = [],
     pageBreaks: Bool = false,
     storyEnd: Int64? = nil
 ) -> Deduplicated {
@@ -2110,9 +2164,10 @@ private func deduplicateByLook(
                 : nearDuplicateFeaturePrintDistance)
         }
         let seenBefore = seen.contains { sameMoment($0.captured, item.captured) && isLookalike($0) }
+            || onWall.contains(where: isLookalike)
         if !seenBefore && !result.looks.contains(where: isLookalike) {
             result.kept.append(item)
-            result.looks.append(Look(print: print, captured: item.captured))
+            result.looks.append(Look(print: print, captured: item.captured, url: item.url))
         }
     }
 
