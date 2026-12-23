@@ -21,23 +21,9 @@ private struct TileItem: Sendable {
     /// Capture time as `yyyyMMddHHmmss` (see `PhotoTimeline.times`); nil for photos
     /// drawn from the whole-library fallback pool, which has no dates.
     var captured: Int64? = nil
-}
 
-private final class CachedCGImage {
-    let image: CGImage
-
-    init(_ image: CGImage) {
-        self.image = image
-    }
-}
-
-private struct SkylineSegment {
-    var x: CGFloat
-    var y: CGFloat
-    var width: CGFloat
-
-    var maxX: CGFloat {
-        x + width
+    var aspect: CGFloat {
+        CGFloat(max(pixelWidth, 1)) / CGFloat(max(pixelHeight, 1))
     }
 }
 
@@ -56,15 +42,12 @@ private let photosPerScreen = 140
 private let sampleCandidateLimit = 240
 
 // How many distinct photos (after near-duplicate removal) one screen of the story
-// covers at most; the layout shows about `preferredPhotosPerScreen` of them, spread
-// across the stretch, and the next screen carries on right after it. So this sets
+// covers at most; the wall gains about six of them per screen, spread across the
+// stretch, and the next screen carries on right after it. So this sets
 // the pace of the story: on a real library a screen covers a day or a few of a
 // trip, a busy day takes a few screens, and a quiet season is summarised in one.
-// It is also the layout's choice — every row is filled from its own slice of
-// these — so fewer would mean more cropping, and more would skip ever larger parts
-// of the story (30 → 60 gains under one point of layout score while halving the
-// share of the story shown). Vision analysis, the most expensive thing the saver
-// does, walks only as far as it takes to find these.
+// Vision analysis, the most expensive thing the saver does, walks only as far as it
+// takes to find these.
 private let keptTilesPerScreen = 30
 
 // How many recently told months to remember, so a new story doesn't start where
@@ -102,7 +85,7 @@ private let pageMinimumPhotos = 16
 private let lastPageMinimumPhotos = 10
 
 // Only previews whose long edge is at least this many pixels are eligible, so
-// enlarged mosaic tiles stay reasonably crisp. 640 covers most months.
+// enlarged tiles stay reasonably crisp. 640 covers most months.
 private let minimumRenditionLongSide = 640.0
 
 // Two tiles whose Vision feature prints are within this distance are treated as
@@ -160,47 +143,195 @@ private let blurrySharpness: Float = 800
 private let blurAnalysisLongSide = 640
 private let sharpnessGrid = 4
 
-// About how many photos one screen should show, whatever its size: few enough
-// that each is large, enough to read as a mosaic. The mosaic always uses a whole
-// number of rows that exactly fills the screen (no gaps, no black bands); the row
-// count is the one that, for photos of the sample's average shape, comes closest
-// to this. So a month of portraits gets taller rows than a month of landscapes.
-private let preferredPhotosPerScreen: CGFloat = 10
+// How many photos have to be left in the library for a story to go on: about a
+// screen's worth.
+private let minimumPhotosToContinue = 10
 
-// How much of the timeline one screen lays out (the whole de-duplicated buffer),
-// and the most photos `fitRow` will put in one row. Each row picks from its own
-// slice of this, so it is built from photos whose combined aspect ratio matches
-// the row almost exactly and fills the screen width with next to no cropping.
-private let rowLookahead = keptTilesPerScreen
-private let maxPhotosPerRow = 7
+// The mosaic is one wall of full-height columns, read down and then right, that
+// travels past the screen: the "glide". All of these are fractions of the screen
+// width unless noted.
+//
+// How far the wall travels from one screen to the next, as nearly as whole columns
+// allow. Under 1, so part of the old view is still there after the move.
+private let glideTravel: CGFloat = 0.72
+// How far the wall creeps on while a screen rests, bringing its last column fully
+// into view.
+private let glideDrift: CGFloat = 0.07
+// The widest a column gets: this share of the screen width, and of its height. A
+// column takes photos until it is no wider. On a landscape display that is one
+// portrait or two landscapes.
+private let columnMaxWidth: CGFloat = 0.6
+private let columnMaxAspect: CGFloat = 0.8
+// A column whose photos would be enlarged more than this takes one photo more, so
+// 640px previews aren't blown up to the full height of a Retina display.
+private let columnMaxUpscale: CGFloat = 2.7
+// Photos are cut this much larger than their tile, which is what lets them shift
+// inside it as the wall moves.
+private let parallaxZoom: CGFloat = 1.1
+private let glideDuration: CFTimeInterval = 2.0
+// Columns set off one after the other, from the left: one a screen width further
+// along starts this much later, so gaps open between them and close again.
+private let glideStagger: CFTimeInterval = 0.13
 
-private final class LightpaperTiledView: NSView {
-    /// In display order once laid out: the shown photos first, matching `tileFrames`.
-    private var items: [TileItem]
-    /// The same photos in capture order, which every layout is composed from — so a
-    /// relayout (a new size or scale) reads in capture order too.
-    private var timeline: [TileItem]
-    private var tileFrames: [NSRect] = []
-    private var laidOutWidth: CGFloat = 0
-    private var laidOutViewportHeight: CGFloat = 0
+/// A column of the wall: photos of one width, stacked in capture order to exactly
+/// the height of the screen.
+private struct WallColumn {
+    var items: [TileItem]
+    var width: CGFloat
+
+    /// Composes columns from a stretch of the story, in capture order, about
+    /// `target` wide together; with `fill`, at least that wide. The columns are
+    /// spread over the whole stretch when it has photos to spare. `extra` makes
+    /// every other column of landscapes one photo taller, so the wall doesn't settle
+    /// into a grid; it carries over from one screen to the next.
+    static func compose(
+        _ items: [TileItem],
+        viewport: CGSize,
+        scale: CGFloat,
+        target: CGFloat,
+        fill: Bool,
+        extra: inout Bool
+    ) -> [WallColumn] {
+        let startExtra = extra
+        var columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, spread: true, extra: &extra)
+        var width = columns.reduce(0) { $0 + $1.width }
+        if width < target * (fill ? 1 : 0.6) {
+            extra = startExtra
+            columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, spread: false, extra: &extra)
+            width = columns.reduce(0) { $0 + $1.width }
+        }
+        // Too few photos for the screen: widen the columns, which crops, rather than
+        // leave part of it black.
+        if fill, width > 0, width < target {
+            for index in columns.indices {
+                columns[index].width *= target / width
+            }
+        }
+        return columns
+    }
+
+    private static func attempt(
+        _ items: [TileItem],
+        viewport: CGSize,
+        scale: CGFloat,
+        target: CGFloat,
+        fill: Bool,
+        spread: Bool,
+        extra: inout Bool
+    ) -> [WallColumn] {
+        let widest = min(viewport.width * columnMaxWidth, viewport.height * columnMaxAspect)
+        var columns: [WallColumn] = []
+        var total: CGFloat = 0
+        var cursor = 0
+        while cursor < items.count, total < target {
+            if spread {
+                // Stops short of the end, so the last column has photos to stack.
+                cursor = max(cursor, min(items.count - 3, Int(CGFloat(items.count) * total / target)))
+            }
+            let portrait = items[cursor].aspect < 1
+            var picked = [items[cursor]]
+            cursor += 1
+            // Adds the next photo, preferring one of the same orientation close by:
+            // a portrait among landscapes would take most of the column.
+            func addNext() -> Bool {
+                guard cursor < items.count else {
+                    return false
+                }
+                let nearby = cursor..<min(cursor + 6, items.count)
+                let next = nearby.first { (items[$0].aspect < 1) == portrait } ?? cursor
+                picked.append(items[next])
+                cursor = next + 1
+                return true
+            }
+
+            var complete = true
+            while naturalWidth(picked, viewport.height) > widest * 1.001 {
+                guard addNext() else {
+                    complete = false
+                    break
+                }
+            }
+            if complete {
+                let width = naturalWidth(picked, viewport.height)
+                let isSoft = picked.contains { width * scale / CGFloat($0.pixelWidth) > columnMaxUpscale }
+                if isSoft {
+                    _ = addNext()
+                }
+                if extra && !portrait {
+                    _ = addNext()
+                }
+            } else if !columns.isEmpty {
+                // Too few photos left for a column: one alone would be cropped to fill it.
+                break
+            }
+            let width = min(naturalWidth(picked, viewport.height), widest)
+            if !fill, !columns.isEmpty, abs(target - total) <= abs(target - total - width) {
+                break
+            }
+            columns.append(WallColumn(items: picked, width: width))
+            total += width
+            if !portrait {
+                extra.toggle()
+            }
+        }
+        return columns
+    }
+
+    /// The width at which these photos, uncropped, stack to `height`.
+    private static func naturalWidth(_ items: [TileItem], _ height: CGFloat) -> CGFloat {
+        height / items.reduce(0) { $0 + 1 / $1.aspect }
+    }
+}
+
+/// The wall of photos and its movement. Screens are added at its right end with
+/// `prepare`, then travelled to with `glide`.
+private final class LightpaperWallView: NSView {
+    struct Tile {
+        let item: TileItem
+        /// Clips the photo; as wide as the column.
+        let container: CALayer
+        let image: CALayer
+    }
+
+    fileprivate struct Column {
+        let layer: CALayer
+        var x: CGFloat
+        let width: CGFloat
+        let tiles: [Tile]
+    }
+
+    /// A screen that is composed and decoded but not on the wall yet.
+    final class Page {
+        fileprivate let items: [TileItem]
+        fileprivate let columns: [Column]
+        fileprivate let size: CGSize
+        fileprivate let scale: CGFloat
+        fileprivate let extra: Bool
+
+        fileprivate init(items: [TileItem], columns: [Column], size: CGSize, scale: CGFloat, extra: Bool) {
+            self.items = items
+            self.columns = columns
+            self.size = size
+            self.scale = scale
+            self.extra = extra
+        }
+    }
+
+    private let strip = CALayer()
+    private var columns: [Column] = []
+    /// Where on the wall the left edge of the screen rests, before the drift.
+    private var offset: CGFloat = 0
+    private var extra = false
+    private var shownItems: [TileItem] = []
+    private var laidOutSize: CGSize = .zero
     private var laidOutScale: CGFloat = 0
-    private let imageCache = NSCache<NSURL, CachedCGImage>()
-    // One clipping container layer per tile (holding the drifting image layer),
-    // rebuilt whenever the layout changes. Tracked so the previous set can be
-    // torn down before a rebuild.
-    private var tileLayers: [CALayer] = []
-    private var layoutGeneration = 0
 
-    init(items: [TileItem]) {
-        self.items = items
-        self.timeline = items
-        super.init(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000))
+    override init(frame: NSRect) {
+        super.init(frame: frame)
         wantsLayer = true
-        // Clear (not black) so that during a staggered reveal the previous gallery
-        // shows through wherever a new tile hasn't faded in yet. Gaps still read as
-        // black because the saver view's own layer is black (commonInit).
-        layer?.backgroundColor = NSColor.clear.cgColor
-        imageCache.countLimit = 240
+        layer?.masksToBounds = true
+        strip.anchorPoint = .zero
+        layer?.addSublayer(strip)
     }
 
     required init?(coder: NSCoder) {
@@ -209,430 +340,277 @@ private final class LightpaperTiledView: NSView {
 
     override var isFlipped: Bool { true }
 
-    /// Fades each tile container in on a staggered delay so the mosaic assembles
-    /// in a diagonal wave (top-left first) rather than all at once. Purely
-    /// opacity-based, so nothing moves. Total time ≈ `spread + perTile`.
-    func revealTiles(perTile: CFTimeInterval = 0.8, spread: CFTimeInterval = 0.8) {
-        guard !tileLayers.isEmpty else {
-            return
+    private var scale: CGFloat {
+        max(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1, 1)
+    }
+
+    /// Every tile on the wall with its frame in this view's coordinates at rest.
+    var tiles: [(tile: Tile, frame: CGRect)] {
+        columns.flatMap { column in
+            column.tiles.map { ($0, $0.container.frame.offsetBy(dx: column.x - offset, dy: 0)) }
         }
-
-        // Order along a diagonal by each tile's top-left corner. The mosaic is a
-        // justified layout (no clean grid), so derive the wave from frame geometry.
-        let diagonals = tileLayers.map { $0.frame.minX + $0.frame.minY }
-        let minD = diagonals.min() ?? 0
-        let maxD = diagonals.max() ?? 0
-        let range = max(maxD - minD, 1)
-
-        let now = CACurrentMediaTime()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (index, layer) in tileLayers.enumerated() {
-            let position = (diagonals[index] - minD) / range
-            let jitter = CFTimeInterval.random(in: -0.06...0.06)
-            let delay = max(0, CFTimeInterval(position) * spread + jitter)
-
-            layer.opacity = 1
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0
-            fade.toValue = 1
-            fade.duration = perTile
-            fade.beginTime = now + delay
-            fade.fillMode = .backwards
-            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer.add(fade, forKey: "reveal")
-        }
-        CATransaction.commit()
-    }
-
-    func appendItems(_ newItems: [TileItem]) {
-        guard !newItems.isEmpty else {
-            return
-        }
-        items.append(contentsOf: newItems)
-        timeline.append(contentsOf: newItems)
-        invalidateTileLayout()
-        needsLayout = true
-        needsDisplay = true
-    }
-
-    var pageCount: Int {
-        updateTileLayout()
-        let height = viewportHeight()
-        return max(Int(floor(frame.height / height)), 1)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        needsLayout = true
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        updateTileLayout()
+        relayoutIfNeeded()
     }
 
-    /// Rebuilds the per-tile layer tree to match `tileFrames`: a clipping
-    /// container per tile holding an aspect-fill image layer. Images decode
-    /// off-main and their `contents` are assigned when ready. Called only when
-    /// the layout actually changes.
-    private func rebuildTileLayers() {
-        guard let hostLayer = layer else {
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+
+    /// A display that changed size or scale gets the screen it is on composed anew.
+    private func relayoutIfNeeded() {
+        guard !shownItems.isEmpty, bounds.size != laidOutSize || scale != laidOutScale else {
             return
         }
-        layoutGeneration += 1
-        let generation = layoutGeneration
-        let backing = max(window?.backingScaleFactor ?? laidOutScale, 1)
+        let page = compose(shownItems, opening: true)
+        decode(page) {}
+        open(page)
+    }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+    // MARK: Screens
 
-        tileLayers.forEach { $0.removeFromSuperlayer() }
-        tileLayers.removeAll(keepingCapacity: true)
+    /// Composes the next screen and decodes its photos off the main thread, then
+    /// calls `ready` on it. Decoding comes first so that no empty tile slides in.
+    func prepare(_ items: [TileItem], ready: @escaping (Page) -> Void) {
+        let page = composeNext(items)
+        decode(page) { ready(page) }
+    }
 
-        for (index, frame) in tileFrames.enumerated() {
-            let container = CALayer()
-            container.frame = frame
-            container.masksToBounds = true
-            // Clear (not black): the aspect-fill image covers the whole container, so
-            // the only time the background shows is before the image has decoded. Black
-            // there made a freshly-revealed tile flash as a black box over the previous
-            // screen during the staggered fade; clear lets the previous screen show
-            // through until the photo lands.
-            container.backgroundColor = NSColor.clear.cgColor
+    func composeNext(_ items: [TileItem]) -> Page {
+        compose(items, opening: columns.isEmpty)
+    }
 
-            let imageLayer = CALayer()
-            imageLayer.frame = container.bounds
-            imageLayer.contentsGravity = .resizeAspectFill
-            imageLayer.contentsScale = backing
-            imageLayer.masksToBounds = true
-            container.addSublayer(imageLayer)
+    /// Puts a screen up at once, as the start of a new wall.
+    func open(_ page: Page) {
+        withoutActions {
+            strip.removeAllAnimations()
+            columns.forEach { $0.layer.removeFromSuperlayer() }
+            columns = []
+            offset = 0
+            strip.position = .zero
+            add(page)
+            columns.forEach { setParallax($0, from: nil, delay: 0) }
+        }
+    }
 
-            hostLayer.addSublayer(container)
-            tileLayers.append(container)
+    /// Travels to a screen: the columns set off one after the other and settle, and
+    /// the wall creeps on until the next move, `rest` seconds from now. The first
+    /// screen of a wall comes in from the right.
+    func glide(to page: Page, rest: CFTimeInterval) {
+        // The display changed while the photos were decoding.
+        guard page.size == bounds.size, page.scale == scale else {
+            let page = compose(page.items, opening: true)
+            decode(page) {}
+            open(page)
+            return
+        }
+        let reduceMotion = prefersReducedMotion()
+        let width = bounds.width
+        let isFirst = columns.isEmpty
 
-            let item = items[index]
-            let maxPixelSize = Int(ceil(max(frame.width, frame.height) * backing))
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let cached = self?.cachedImage(for: item, maxPixelSize: maxPixelSize) else {
-                    return
-                }
-                DispatchQueue.main.async { [weak self] in
-                    // Skip if the layout was rebuilt while this decode was in flight.
-                    guard let self, self.layoutGeneration == generation else {
-                        return
-                    }
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    imageLayer.contents = cached.image
-                    CATransaction.commit()
-                }
+        withoutActions {
+            // Rebase the wall on where the screen is now, so coordinates stay small
+            // however long it runs, and drop what has gone by.
+            let here = -(strip.presentation() ?? strip).position.x
+            strip.removeAllAnimations()
+            for index in columns.indices {
+                columns[index].x -= here
+                columns[index].layer.position.x = columns[index].x
+            }
+            columns.filter { $0.x + $0.width <= 0 }.forEach { $0.layer.removeFromSuperlayer() }
+            columns.removeAll { $0.x + $0.width <= 0 }
+            let known = columns.count
+            add(page)
+
+            let end = columns.last.map { $0.x + $0.width } ?? width
+            let previousOffset: CGFloat = isFirst ? -width : 0
+            offset = isFirst ? 0 : max(0, snap(end - width * (1 + glideDrift)))
+            let rested = max(offset, min(offset + width * glideDrift, end - width))
+            strip.position = CGPoint(x: reduceMotion ? -offset : -rested, y: 0)
+
+            if reduceMotion {
+                columns.forEach { setParallax($0, from: nil, delay: 0) }
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.9
+                layer?.add(fade, forKey: "fade")
+                return
+            }
+
+            let drift = CABasicAnimation(keyPath: "position.x")
+            drift.fromValue = -offset
+            drift.toValue = -rested
+            drift.duration = rest
+            drift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            strip.add(drift, forKey: "drift")
+
+            let travel = offset - previousOffset
+            let nearest = columns.first.map { max($0.x - previousOffset, 0) } ?? 0
+            for (index, column) in columns.enumerated() {
+                let distance = max(column.x - previousOffset, 0) - nearest
+                let delay = glideStagger * CFTimeInterval(min(distance / width, 2))
+                let move = CABasicAnimation(keyPath: "position.x")
+                move.isAdditive = true
+                move.fromValue = travel
+                move.toValue = 0
+                time(move, delay: delay)
+                column.layer.add(move, forKey: "glide")
+                setParallax(column, from: previousOffset, isNew: index >= known, delay: delay)
             }
         }
-
-        CATransaction.commit()
     }
 
-    private func updateTileLayout() {
-        let availableWidth = max(enclosingScrollView?.contentView.bounds.width ?? bounds.width, 1)
-        let availableHeight = viewportHeight()
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
-        guard tileFrames.isEmpty
-                || abs(availableWidth - laidOutWidth) > 0.5
-                || abs(availableHeight - laidOutViewportHeight) > 0.5
-                || abs(scale - laidOutScale) > 0.01 else {
-            return
-        }
+    // MARK: Building
 
-        laidOutWidth = availableWidth
-        laidOutViewportHeight = availableHeight
-        laidOutScale = scale
-        tileFrames.removeAll(keepingCapacity: true)
-        updateEditorialLayout(availableWidth: availableWidth, scale: scale)
+    private func compose(_ items: [TileItem], opening: Bool) -> Page {
+        let size = bounds.size
+        let scale = self.scale
+        var extra = opening ? false : self.extra
+        let end = columns.last.map { $0.x + $0.width } ?? 0
+        let target = opening
+            ? size.width * (1 + glideDrift)
+            : max(offset + size.width * (glideTravel + 1 + glideDrift) - end, 1)
+        let composed = WallColumn.compose(items, viewport: size, scale: scale, target: target, fill: opening, extra: &extra)
+        var x: CGFloat = 0
+        let built = withoutActions {
+            composed.enumerated().map { index, column in
+                // The last column of an opening screen is rounded up, so that no
+                // sliver of black is left at the edge.
+                let width = (column.width * scale).rounded(index == composed.count - 1 ? .up : .toNearestOrAwayFromZero) / scale
+                defer { x += width }
+                return build(column.items, x: x, width: width, height: size.height)
+            }
+        }
+        return Page(items: items, columns: built, size: size, scale: scale, extra: extra)
     }
 
-    private func invalidateTileLayout() {
-        tileFrames.removeAll(keepingCapacity: true)
-        laidOutWidth = 0
-        laidOutViewportHeight = 0
-        laidOutScale = 0
-    }
-
-    /// Full-bleed justified mosaic: a whole number of equal-height rows that exactly
-    /// fills the viewport, no gutters. `timeline` is a stretch of the story, and the
-    /// screen reads in capture order — top row first, each row left to right — with
-    /// every row filled from its own consecutive slice of it by the photos whose
-    /// combined aspect ratio best matches the row's, so tiles keep their natural
-    /// shape. `items` becomes the displayed photos in display order, matching
-    /// `tileFrames`, followed by the rest.
-    private func updateEditorialLayout(availableWidth: CGFloat, scale: CGFloat) {
-        let viewportHeight = viewportHeight()
-        frame = NSRect(x: 0, y: 0, width: availableWidth, height: viewportHeight)
-        guard !timeline.isEmpty else {
-            rebuildTileLayers()
-            return
-        }
-
-        // Estimate the row count from the sample's average shape (r rows hold
-        // ≈ r² · W / (H · meanAspect) photos), then compose the screen at that count
-        // and its neighbours and keep the one whose actual photo count is closest to
-        // the preference — the estimate alone runs high when rows fill with portraits.
-        let lookahead = timeline.prefix(rowLookahead)
-        let meanAspect = lookahead.reduce(0) { $0 + aspect($1) } / CGFloat(lookahead.count)
-        let estimate = Int((preferredPhotosPerScreen * viewportHeight * meanAspect / availableWidth).squareRoot().rounded())
-        let candidates = (max(1, estimate - 1)...max(1, estimate + 1)).map {
-            composeRows(count: $0, width: availableWidth, height: viewportHeight)
-        }
-        let rows = candidates.min { a, b in
-            abs(log(CGFloat(a.flatMap { $0 }.count) / preferredPhotosPerScreen))
-                < abs(log(CGFloat(b.flatMap { $0 }.count) / preferredPhotosPerScreen))
-        } ?? []
-        let shown = rows.flatMap { $0 }
-        let shownURLs = Set(shown.map(\.url))
-        items = shown + timeline.filter { !shownURLs.contains($0.url) }
-
-        // Each row's natural justified height, scaled together so the rows sum to the
-        // viewport exactly. Rows are already near-equal, so the scale (and the crop
-        // it implies) is tiny. Edges are snapped to device pixels so no hairline of
-        // background shows between tiles.
-        let natural = rows.map { row in availableWidth / row.reduce(0) { $0 + aspect($1) } }
-        let fill = viewportHeight / natural.reduce(0, +)
+    private func build(_ items: [TileItem], x: CGFloat, width: CGFloat, height: CGFloat) -> Column {
+        let layer = CALayer()
+        layer.anchorPoint = .zero
+        layer.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        layer.position = CGPoint(x: x, y: 0)
+        let natural = items.reduce(0) { $0 + 1 / $1.aspect }
         var top: CGFloat = 0
         var cumulative: CGFloat = 0
-        for (index, row) in rows.enumerated() {
-            cumulative += natural[index] * fill
-            let bottom = index == rows.count - 1 ? viewportHeight : snap(cumulative, scale: scale)
-            appendRow(row, y: top, height: bottom - top, availableWidth: availableWidth, scale: scale)
+        let tiles = items.enumerated().map { index, item in
+            cumulative += height / item.aspect / natural
+            let bottom = index == items.count - 1 ? height : snap(cumulative)
+            let container = CALayer()
+            container.frame = CGRect(x: 0, y: top, width: width, height: bottom - top)
+            container.masksToBounds = true
+            let image = CALayer()
+            // Aspect-fill, a little larger than the tile.
+            let fill = max(width, (bottom - top) * item.aspect) * parallaxZoom
+            image.bounds = CGRect(x: 0, y: 0, width: fill, height: fill / item.aspect)
+            image.position = CGPoint(x: width / 2, y: (bottom - top) / 2)
+            image.contentsGravity = .resize
+            container.addSublayer(image)
+            layer.addSublayer(container)
             top = bottom
+            return Tile(item: item, container: container, image: image)
         }
-
-        rebuildTileLayers()
+        return Column(layer: layer, x: x, width: width, tiles: tiles)
     }
 
-    /// `count` justified rows for a `width`×`height` screen, reading in capture
-    /// order. The timeline buffer is cut into `count` consecutive stretches, one per
-    /// row, so each row is later than the one above, and each row is filled with the
-    /// photos of its stretch whose aspect ratios best sum to the row's, kept in
-    /// capture order left to right. Where the cuts fall is chosen for the screen as
-    /// a whole: each stretch may run from half to twice an even share of the buffer,
-    /// and the cuts that let every row fill best win. So the screen still spans the
-    /// whole buffer, while a row that would otherwise be stuck with a run of
-    /// portraits can reach a little further for the landscape it needs.
-    private func composeRows(count: Int, width: CGFloat, height: CGFloat) -> [[TileItem]] {
-        let targetAspect = width / (height / CGFloat(count))
-        let perRow = preferredPhotosPerScreen / CGFloat(count)
-        let timeline = Array(self.timeline.prefix(rowLookahead))
-        let aspects = timeline.map(aspect)
-        let n = timeline.count
-        let rowCount = min(count, n)
-        guard rowCount > 0 else {
-            return []
+    private func add(_ page: Page) {
+        let end = columns.last.map { $0.x + $0.width } ?? 0
+        for var column in page.columns {
+            column.x += end
+            column.layer.position.x = column.x
+            strip.addSublayer(column.layer)
+            columns.append(column)
         }
+        extra = page.extra
+        shownItems = page.items
+        laidOutSize = page.size
+        laidOutScale = page.scale
+    }
 
-        let share = Double(n) / Double(rowCount)
-        let shortest = max(1, Int((share * 0.5).rounded(.down)))
-        let longest = max(shortest, Int((share * 2).rounded(.up)))
-        // Best fill of each stretch `start..<end`, keyed `start * (n + 1) + end`.
-        // Seams are left out here — they depend on the row above, which isn't
-        // decided yet — and scored when the chosen rows are filled for real below.
-        var fits: [Int: CGFloat] = [:]
-        func fitCost(_ start: Int, _ end: Int) -> CGFloat {
-            let key = start * (n + 1) + end
-            if let cost = fits[key] {
-                return cost
-            }
-            let cost = fitRow(Array(aspects[start..<end]), target: targetAspect, perRow: perRow, avoiding: [], budget: 2_000).cost
-            fits[key] = cost
-            return cost
-        }
-
-        // total[r][end]: least summed cost of `r` rows covering `0..<end`, and where
-        // the last of them starts.
-        var total = [[CGFloat]](repeating: [CGFloat](repeating: .infinity, count: n + 1), count: rowCount + 1)
-        var cut = [[Int]](repeating: [Int](repeating: 0, count: n + 1), count: rowCount + 1)
-        total[0][0] = 0
-        for row in 1...rowCount {
-            for end in 1...n {
-                guard end >= shortest else {
-                    continue
-                }
-                for start in max(0, end - longest)...(end - shortest) where total[row - 1][start] < .infinity {
-                    let value = total[row - 1][start] + fitCost(start, end)
-                    if value < total[row][end] {
-                        total[row][end] = value
-                        cut[row][end] = start
-                    }
+    private func decode(_ page: Page, ready: @escaping () -> Void) {
+        let scale = page.scale
+        let group = DispatchGroup()
+        for tile in page.columns.flatMap(\.tiles) {
+            let longEdge = Int(ceil(max(tile.image.bounds.width, tile.image.bounds.height) * scale))
+            let item = tile.item
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let decoded = decodeImage(item, longEdge: longEdge)
+                DispatchQueue.main.async {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    tile.image.contents = decoded
+                    CATransaction.commit()
+                    group.leave()
                 }
             }
         }
-        var bounds = [n]
-        if total[rowCount][n] < .infinity {
-            for row in stride(from: rowCount, to: 0, by: -1) {
-                bounds.insert(cut[row][bounds[0]], at: 0)
+        group.notify(queue: .main, execute: ready)
+    }
+
+    // MARK: Motion
+
+    /// Shifts a column's photos inside their tiles according to where on the screen
+    /// the column rests, moving them there along with the glide that starts from
+    /// `previousOffset`: from where they are, or for a new column, from where they
+    /// would have been.
+    private func setParallax(_ column: Column, from previousOffset: CGFloat?, isNew: Bool = true, delay: CFTimeInterval) {
+        func shift(_ tile: Tile, at offset: CGFloat) -> CGFloat {
+            let place = (column.x - offset + column.width / 2) / max(bounds.width, 1) - 0.5
+            let slack = tile.image.bounds.width - column.width
+            return column.width / 2 - slack / 2 * min(max(place, -1), 1)
+        }
+        for tile in column.tiles {
+            let before = previousOffset.map { isNew ? shift(tile, at: $0) : tile.image.position.x }
+            tile.image.removeAnimation(forKey: "parallax")
+            tile.image.position.x = shift(tile, at: offset)
+            guard let before else {
+                continue
             }
-        } else {
-            bounds = (0...rowCount).map { n * $0 / rowCount }
+            let move = CABasicAnimation(keyPath: "position.x")
+            move.fromValue = before
+            move.toValue = tile.image.position.x
+            time(move, delay: delay)
+            tile.image.add(move, forKey: "parallax")
         }
-
-        var rows: [[TileItem]] = []
-        var seams: [CGFloat] = []
-        for row in 0..<rowCount {
-            let stretch = Array(timeline[bounds[row]..<bounds[row + 1]])
-            // `fitRow` returns ascending indices, which is capture order.
-            let picked = fitRow(stretch.map(aspect), target: targetAspect, perRow: perRow, avoiding: seams)
-                .picked.map { stretch[$0] }
-            rows.append(picked)
-            seams = seamPositions(picked.map(aspect))
-        }
-        return rows
     }
 
-    /// Interior tile edges of a justified row, as fractions of its width.
-    private func seamPositions(_ aspects: [CGFloat]) -> [CGFloat] {
-        let total = aspects.reduce(0, +)
-        var running: CGFloat = 0
-        return aspects.dropLast().map { running += $0; return running / total }
+    private func time(_ animation: CABasicAnimation, delay: CFTimeInterval) {
+        animation.beginTime = CACurrentMediaTime() + delay
+        animation.duration = glideDuration
+        animation.fillMode = .backwards
+        // Ease-in-out, quintic: a slow start, a swift middle, a long settle.
+        animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.83, 0, 0.17, 1)
     }
 
-    private func aspect(_ item: TileItem) -> CGFloat {
-        CGFloat(item.pixelWidth) / CGFloat(max(item.pixelHeight, 1))
-    }
-
-    private func snap(_ value: CGFloat, scale: CGFloat) -> CGFloat {
+    private func snap(_ value: CGFloat) -> CGFloat {
         (value * scale).rounded() / scale
     }
 
-    /// Indices (ascending) into `aspects` of the photos (at most `maxPhotosPerRow`)
-    /// that best fill a row of aspect `target`, in the order given. Mostly that is
-    /// the aspect sum closest to the target (which is what keeps tiles uncropped); as
-    /// lighter tie-breaks it prefers about `perRow` photos and tile edges that don't
-    /// line up with the row above (`avoiding`), since stacked seams read as a rigid
-    /// grid rather than a mosaic. Depth-first in the given order, replacing the best
-    /// only on strict improvement, so ties keep the earlier photos. Also returns the
-    /// winning cost, so rows can be compared.
-    private func fitRow(
-        _ aspects: [CGFloat],
-        target: CGFloat,
-        perRow: CGFloat,
-        avoiding previousSeams: [CGFloat],
-        budget searchBudget: Int = 20_000
-    ) -> (picked: [Int], cost: CGFloat) {
-        var best: [Int] = []
-        var bestCost = CGFloat.greatestFiniteMagnitude
-        var current: [Int] = []
-        // Cost of each photo a row is off its share of `preferredPhotosPerScreen`,
-        // relative to that share. Strong enough that a row doesn't fill with a band of
-        // slim portraits between rows of wide landscapes just to dodge a seam.
-        let countWeight: CGFloat = 0.1
-
-        func cost(sum: CGFloat) -> CGFloat {
-            var value = abs(sum - target) / target
-            value += countWeight * abs(CGFloat(current.count) - perRow) / perRow
-            // Only worth checking seams when this subset could still win.
-            if !previousSeams.isEmpty, value < bestCost {
-                let aligned = seamPositions(current.map { aspects[$0] }).filter { seam in
-                    previousSeams.contains { abs($0 - seam) < 0.04 }
-                }.count
-                value += 0.04 * CGFloat(aligned)
-            }
-            return value
-        }
-
-        let widest = aspects.max() ?? 0
-        // Exact-shape previews keep the search to at most a few thousand subsets, but a
-        // library of custom crops (every photo a different shape) can explode it to
-        // hundreds of thousands. A fixed budget bounds layout time on the main thread
-        // and stays deterministic; by then such a varied pool has long since offered
-        // a near-perfect fit.
-        var budget = searchBudget
-
-        func search(from start: Int, sum: CGFloat) {
-            budget -= 1
-            if !current.isEmpty {
-                let value = cost(sum: sum)
-                if value < bestCost {
-                    bestCost = value
-                    best = current
-                }
-            }
-            // Photos past `perRow` only raise the count penalty, so the count that can
-            // still beat the best is bounded; and if even that many of the widest
-            // remaining photos can't get close enough to the target, no subset below
-            // this one can win.
-            let countLimit = min(
-                CGFloat(maxPhotosPerRow),
-                bestCost == .greatestFiniteMagnitude ? .greatestFiniteMagnitude : perRow + bestCost * perRow / countWeight
-            )
-            let slots = min(countLimit - CGFloat(current.count), CGFloat(aspects.count - start))
-            guard budget > 0, slots >= 1, sum < target,
-                  (target - (sum + slots * widest)) / target < bestCost else {
-                return
-            }
-            // A photo with the same aspect ratio as one already tried at this position
-            // leads to the same sums and seams as that earlier photo, which wins ties,
-            // so its whole subtree can be skipped. Previews come in a handful of exact
-            // shapes (3:2, 2:3, …), so this prunes most of the search.
-            var tried: [CGFloat] = []
-            for index in start..<aspects.count where !tried.contains(aspects[index]) {
-                tried.append(aspects[index])
-                current.append(index)
-                search(from: index + 1, sum: sum + aspects[index])
-                current.removeLast()
-            }
-        }
-
-        search(from: 0, sum: 0)
-        return (best, bestCost)
+    @discardableResult
+    private func withoutActions<T>(_ body: () -> T) -> T {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        return body()
     }
+}
 
-    private func appendRow(_ row: [TileItem], y: CGFloat, height: CGFloat, availableWidth: CGFloat, scale: CGFloat) {
-        let rowAspect = row.reduce(CGFloat(0)) { $0 + aspect($1) }
-        var x: CGFloat = 0
-        var cumulative: CGFloat = 0
-
-        for (index, item) in row.enumerated() {
-            cumulative += availableWidth * aspect(item) / rowAspect
-            let right = index == row.count - 1 ? availableWidth : snap(cumulative, scale: scale)
-            tileFrames.append(NSRect(x: x, y: y, width: right - x, height: height))
-            x = right
-        }
+/// Decodes only as large as the tile needs, and never larger than the image's own
+/// resolution, which keeps decoding fast and memory bounded.
+private func decodeImage(_ item: TileItem, longEdge: Int) -> CGImage? {
+    guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil) else {
+        return nil
     }
-
-    private func viewportHeight() -> CGFloat {
-        max(enclosingScrollView?.contentView.bounds.height ?? bounds.height, 1)
-    }
-
-    private func cachedImage(for item: TileItem, maxPixelSize: Int) -> CachedCGImage? {
-        let key = item.url as NSURL
-        // Decode only as large as the tile needs, and never larger than the
-        // image's own resolution — keeps decoding fast and memory bounded across
-        // a dense screenful of tiles.
-        let target = max(min(maxPixelSize, max(item.pixelWidth, item.pixelHeight)), 1)
-
-        if let image = imageCache.object(forKey: key),
-           max(image.image.width, image.image.height) >= Int(Double(target) * 0.9) {
-            return image
-        }
-
-        guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil),
-              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: target,
-                kCGImageSourceShouldCache: false
-              ] as CFDictionary) else {
-            return nil
-        }
-
-        let image = CachedCGImage(cgImage)
-        imageCache.setObject(image, forKey: key)
-        return image
-    }
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(min(longEdge, max(item.pixelWidth, item.pixelHeight)), 1),
+        kCGImageSourceShouldCache: false
+    ] as CFDictionary)
 }
 
 /// A self-running "indexing your library" placeholder: a centered mosaic of
@@ -762,8 +740,8 @@ private final class IndexingAnimationView: NSView {
 @objc(LightpaperScreenSaverView)
 public final class LightpaperScreenSaverView: ScreenSaverView {
     private var indexingView: IndexingAnimationView?
-    private var currentGallery: NSScrollView?
-    /// The story `currentGallery` belongs to (`StoryScreen.story`).
+    private var wall: LightpaperWallView?
+    /// The story `wall` belongs to (`StoryScreen.story`).
     private var shownStory: Int?
     private var timeline: PhotoTimeline?
     private var fallbackPool: [URL] = []
@@ -787,7 +765,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
     // this, rather than on the next tick, so a library that keeps coming back
     // empty doesn't keep the analysis busy.
     private let emptyScreenRetryDelay: TimeInterval = 5
-    // Earliest time the next screen may start being prepared, set when a gallery
+    // Earliest time the next screen may start being prepared, set when a screen
     // is actually presented, so the dwell is measured from presentation rather
     // than from when preparing began. Otherwise the saver would spend nearly all
     // its time preparing screens rather than resting on one — which is the whole
@@ -824,15 +802,14 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
         guard Date() >= nextSwapAllowedAt else {
             return
         }
-        showNextScreen(animated: true)
+        showNextScreen()
     }
 
 
     public override func layout() {
         super.layout()
         indexingView?.frame = bounds
-        currentGallery?.frame = bounds
-        currentGallery?.documentView?.layoutSubtreeIfNeeded()
+        wall?.frame = bounds
     }
 
     private func commonInit() {
@@ -867,19 +844,19 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                 self.nextSwapAllowedAt = Date().addingTimeInterval(remaining + self.tickInterval)
                 if remaining > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
-                        self?.showNextScreen(animated: false)
+                        self?.showNextScreen()
                     }
                 } else {
-                    self.showNextScreen(animated: false)
+                    self.showNextScreen()
                 }
             }
         }
     }
 
     /// Prepares the next screen of the story — the stretch of the timeline right
-    /// after the one last shown — and cross-fades it in. Without a dated catalog,
+    /// after the one last shown — and travels to it. Without a dated catalog,
     /// screens are drawn from the whole library at random instead.
-    private func showNextScreen(animated: Bool) {
+    private func showNextScreen() {
         // A stopped view (the host may keep one around) mustn't turn the shared
         // story's pages for nobody.
         guard !isSwapping, isAnimating else {
@@ -907,93 +884,66 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
                 guard let self else {
                     return
                 }
-                self.isSwapping = false
                 guard !screen.items.isEmpty else {
+                    self.isSwapping = false
                     self.nextSwapAllowedAt = Date().addingTimeInterval(self.emptyScreenRetryDelay)
                     return
                 }
-                self.presentScreen(screen, animated: animated)
+                self.presentScreen(screen)
             }
         }
     }
 
-    /// Shows the next screen. One from another story than the one on screen first
-    /// lets the old mosaic fade to black and rests there a moment before the new
-    /// one assembles, so the jump to another year reads as a new chapter rather
-    /// than a glitch in the timeline. No text: the photos say when it is.
-    private func presentScreen(_ screen: StoryScreen, animated: Bool) {
-        let changesStory = screen.story != shownStory
-        shownStory = screen.story
-        guard changesStory, animated, let previous = currentGallery else {
-            presentGallery(items: screen.items, animated: animated)
+    /// Shows the next screen, once its photos are decoded. A screen of the same
+    /// story joins the wall, which glides on to it. One from another story first lets
+    /// the old wall fade to black and rests there a moment before a new one comes in,
+    /// so the jump to another year reads as a new chapter rather than a glitch in the
+    /// timeline. No text: the photos say when it is.
+    ///
+    /// `isSwapping` stays set until the screen is up, so no other is prepared
+    /// meanwhile.
+    private func presentScreen(_ screen: StoryScreen) {
+        if let wall, screen.story == shownStory {
+            wall.prepare(screen.items) { [weak self] page in
+                self?.present(page, on: wall)
+            }
             return
         }
-        let curtain: TimeInterval = 1.3
-        nextSwapAllowedAt = Date().addingTimeInterval(curtain + screenDwell)
-        currentGallery = nil
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.9
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            previous.animator().alphaValue = 0
-        } completionHandler: {
-            previous.removeFromSuperview()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + curtain) { [weak self] in
-            self?.presentGallery(items: screen.items, animated: true)
+        shownStory = screen.story
+        let next = LightpaperWallView(frame: bounds)
+        next.autoresizingMask = [.width, .height]
+        // In the window before it is laid out, so it knows the display's scale.
+        addSubview(next, positioned: .below, relativeTo: wall ?? indexingView)
+        next.prepare(screen.items) { [weak self] page in
+            guard let self else {
+                return
+            }
+            guard let previous = self.wall else {
+                self.wall = next
+                self.present(page, on: next)
+                return
+            }
+            self.wall = next
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.9
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                previous.animator().alphaValue = 0
+            } completionHandler: {
+                previous.removeFromSuperview()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+                self?.present(page, on: next)
+            }
         }
     }
 
-    private func presentGallery(items: [TileItem], animated: Bool) {
+    private func present(_ page: LightpaperWallView.Page, on wall: LightpaperWallView) {
         // Start the dwell clock from the moment a screen goes up, not from when
-        // work began. The paths that bail out before presenting (no sample, or
-        // everything filtered away) retry sooner instead of idling for a full
-        // dwell on a blank screen.
+        // work began.
+        isSwapping = false
         nextSwapAllowedAt = Date().addingTimeInterval(screenDwell)
         hideIndexingAnimation()
-
-        let gallery = makeGallery(items: items)
-        gallery.frame = bounds
-        gallery.autoresizingMask = [.width, .height]
-        addSubview(gallery)
-        gallery.documentView?.layoutSubtreeIfNeeded()
-
-        let previous = currentGallery
-        currentGallery = gallery
-
-        if animated, let tiledView = gallery.documentView as? LightpaperTiledView {
-            // Assemble the new mosaic tile-by-tile in a diagonal wave. The new
-            // gallery is transparent (makeGallery sets drawsBackground = false), so
-            // the previous screen shows through and is replaced region-by-region as
-            // tiles land. Remove the old gallery once the wave completes.
-            let perTile: CFTimeInterval = 0.8
-            let spread: CFTimeInterval = 0.8
-            tiledView.revealTiles(perTile: perTile, spread: spread)
-            // Remove the old gallery once the last tile has finished landing
-            // (+ a small buffer to cover the per-tile jitter).
-            DispatchQueue.main.asyncAfter(deadline: .now() + spread + perTile + 0.1) {
-                previous?.removeFromSuperview()
-            }
-        } else {
-            previous?.removeFromSuperview()
-        }
-    }
-
-    private func makeGallery(items: [TileItem]) -> NSScrollView {
-        let tiledView = LightpaperTiledView(items: items)
-        let scrollView = NSScrollView(frame: bounds)
-        // Transparent so a freshly-presented gallery reveals over (and replaces) the
-        // previous screen during the staggered tile fade. Gaps read as black because
-        // the saver view's own layer is black (commonInit).
-        scrollView.drawsBackground = false
-        scrollView.backgroundColor = .clear
-        scrollView.contentView.drawsBackground = false
-        scrollView.hasVerticalScroller = false
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.verticalScrollElasticity = .none
-        scrollView.horizontalScrollElasticity = .none
-        scrollView.documentView = tiledView
-        return scrollView
+        wall.glide(to: page, rest: screenDwell)
     }
 
     private func showIndexingAnimation() {
@@ -1320,7 +1270,7 @@ private final class StoryTeller {
             return nil
         }
         let next = timeline.index(after: position.time, path: position.path)
-        guard timeline.paths.count - next >= Int(preferredPhotosPerScreen) else {
+        guard timeline.paths.count - next >= minimumPhotosToContinue else {
             return nil
         }
         if let awaited = storyEndPause(afterScreens: position.screens),
@@ -2203,6 +2153,38 @@ private func hidePeopleEnabled() -> Bool {
     if let raw = ProcessInfo.processInfo.environment["LIGHTPAPER_HIDE_PEOPLE"] {
         return (raw as NSString).boolValue
     }
-    let defaults = ScreenSaverDefaults(forModuleWithName: "dev.lightpaper.Lightpaper.ScreenSaver")
-    return defaults?.bool(forKey: "hidePeople") ?? false
+    return isOptionOn("hidePeople")
+}
+
+/// Whether to fade between screens instead of moving the wall: when macOS is set to
+/// Reduce Motion, unless `alwaysGlide` is turned on for the saver.
+/// `LIGHTPAPER_ALWAYS_GLIDE` overrides for testing.
+private func prefersReducedMotion() -> Bool {
+    guard NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        return false
+    }
+    if let raw = ProcessInfo.processInfo.environment["LIGHTPAPER_ALWAYS_GLIDE"] {
+        return !(raw as NSString).boolValue
+    }
+    return !isOptionOn("alwaysGlide")
+}
+
+/// An on/off option set with `defaults -currentHost write`. The screen-saver host is
+/// sandboxed and its preferences live in its own container, which that command
+/// doesn't write to, so the user's own preferences file is read as well (the host may
+/// read any file).
+private func isOptionOn(_ key: String) -> Bool {
+    let domain = "dev.lightpaper.Lightpaper.ScreenSaver"
+    if ScreenSaverDefaults(forModuleWithName: domain)?.bool(forKey: key) == true {
+        return true
+    }
+    var bytes = [UInt8](repeating: 0, count: 16)
+    var timeout = timespec(tv_sec: 1, tv_nsec: 0)
+    // Not NSHomeDirectory, which is the container.
+    guard gethostuuid(&bytes, &timeout) == 0, let home = getpwuid(getuid())?.pointee.pw_dir else {
+        return false
+    }
+    let host = NSUUID(uuidBytes: bytes).uuidString
+    let path = String(cString: home) + "/Library/Preferences/ByHost/\(domain).\(host).plist"
+    return (NSDictionary(contentsOfFile: path)?[key] as? NSNumber)?.boolValue ?? false
 }

@@ -2,11 +2,10 @@
 // with Sources/LightpaperScreenSaver/LightpaperScreenSaver.swift (concatenated by
 // autoresearch.sh) so it can reach the file-private types.
 //
-// For every (fixture screen × display) it presents a gallery through the real
-// `LightpaperScreenSaverView.presentGallery` path in an offscreen window with a
-// pinned backing scale, reads back the tile container layers as displayed, and
-// scores the composition. Contract with the saver: `LightpaperTiledView.tileLayers[i]`
-// is the clipping container showing `items[i]`.
+// For every (fixture screen × display) it opens a real `LightpaperWallView` on the
+// screen in an offscreen window with a pinned backing scale, then glides on to the
+// next two fixture screens. All three resting positions are scored, from the tile
+// frames the wall reports.
 
 import AppKit
 import ScreenSaver
@@ -40,20 +39,6 @@ private struct BenchFixture: Decodable {
     let screens: [Screen]
 }
 
-extension LightpaperTiledView {
-    fileprivate var benchTiles: [(layer: CALayer, item: TileItem)] {
-        Array(zip(tileLayers, items)).map { ($0.0, $0.1) }
-    }
-}
-
-extension LightpaperScreenSaverView {
-    fileprivate func benchPresent(_ items: [TileItem]) -> LightpaperTiledView? {
-        presentGallery(items: items, animated: false)
-        layoutSubtreeIfNeeded()
-        return currentGallery?.documentView as? LightpaperTiledView
-    }
-}
-
 private struct ScreenScore {
     var coverage: Double = 0
     var crop: Double = 0
@@ -61,21 +46,20 @@ private struct ScreenScore {
     var upscale: Double = 0
     var count: Double = 0
     var countTerm: Double = 0
-    var evenness: Double = 0
-    var harmony: Double = 0
+    var ordered: Double = 1
     var overlap: Double = 0
     var beauty: Double = 0
 }
 
-/// Target look (chosen by the user from full-res renders): justified rows, NO gaps,
-/// full-bleed — no black anywhere — with rows of roughly equal height, ~10 photos,
-/// minimal cropping and as little enlargement as possible.
+/// Target look: full-height columns, NO gaps, full-bleed — no black anywhere — with
+/// around eight photos in view, minimal cropping and as little enlargement as
+/// possible. Scores aren't comparable with those of the row mosaic before it.
 private func score(tiles: [(rect: CGRect, item: TileItem)], viewport: CGSize, scale: CGFloat) -> ScreenScore {
     var s = ScreenScore()
     let viewportRect = CGRect(origin: .zero, size: viewport)
-    let visible = tiles.compactMap { tile -> (rect: CGRect, item: TileItem)? in
+    let visible = tiles.compactMap { tile -> (rect: CGRect, whole: CGRect, item: TileItem)? in
         let r = tile.rect.intersection(viewportRect)
-        return r.isNull || r.width < 1 || r.height < 1 ? nil : (r, tile.item)
+        return r.isNull || r.width < 1 || r.height < 1 ? nil : (r, tile.rect, tile.item)
     }
     guard !visible.isEmpty else {
         return s
@@ -106,39 +90,36 @@ private func score(tiles: [(rect: CGRect, item: TileItem)], viewport: CGSize, sc
     s.overlap = Double(hits.reduce(0) { $0 + ($1 > 1 ? 1 : 0) }) / Double(cols * rows)
 
     var areaSum = 0.0, cropSum = 0.0, sharpSum = 0.0, upSum = 0.0
-    var areas: [Double] = []
-    var rowHeights: [Int: CGFloat] = [:]
     for tile in visible {
         let r = tile.rect
         let area = Double(r.width * r.height)
-        let tileAspect = Double(r.width / r.height)
+        // Crop and enlargement are the whole tile's: a column cut by the edge of the
+        // screen comes into full view as the wall moves.
+        let whole = tile.whole
+        let tileAspect = Double(whole.width / whole.height)
         let imageAspect = Double(tile.item.pixelWidth) / Double(tile.item.pixelHeight)
-        let visibleFraction = min(tileAspect / imageAspect, imageAspect / tileAspect)
+        let zoom = Double(parallaxZoom)
+        let visibleFraction = min(tileAspect / imageAspect, imageAspect / tileAspect) / (zoom * zoom)
         let up = max(
-            Double(r.width * scale) / Double(tile.item.pixelWidth),
-            Double(r.height * scale) / Double(tile.item.pixelHeight)
-        )
+            Double(whole.width * scale) / Double(tile.item.pixelWidth),
+            Double(whole.height * scale) / Double(tile.item.pixelHeight)
+        ) * zoom
         areaSum += area
         cropSum += area * visibleFraction
         sharpSum += area * pow(max(1, up), -0.35)
         upSum += area * up
-        areas.append(area)
-        let rowKey = Int((r.minY / 4).rounded())
-        rowHeights[rowKey] = max(rowHeights[rowKey] ?? 0, r.height)
     }
     s.crop = cropSum / areaSum
     s.sharp = sharpSum / areaSum
     s.upscale = upSum / areaSum
     s.count = Double(visible.count)
-    let l = log(s.count / 10)
+    let l = log(s.count / 8)
     s.countTerm = exp(-(l * l) / (2 * 0.6 * 0.6))
-    let heights = rowHeights.values
-    s.evenness = Double((heights.min() ?? 0) / max(heights.max() ?? 1, 1))
-    let sorted = areas.sorted()
-    let median = sorted[sorted.count / 2]
-    s.harmony = 0.5 + 0.5 * min(1, (sorted[0] / median) / 0.4)
-    s.beauty = pow(s.coverage, 4) * s.crop * s.sharp * s.countTerm * pow(s.evenness, 0.5)
-        * s.harmony * max(0, 1 - 4 * s.overlap)
+    // Read down, then right, the photos must be in capture order.
+    let times = tiles.compactMap(\.item.captured)
+    s.ordered = zip(times, times.dropFirst()).allSatisfy { $0 < $1 } ? 1 : 0
+    s.beauty = pow(s.coverage, 4) * s.crop * s.sharp * s.countTerm 
+        * max(0, 1 - 4 * s.overlap)
     return s
 }
 
@@ -164,6 +145,14 @@ private func drawPreview(tiles: [(rect: CGRect, item: TileItem)], viewport: CGSi
     CGImageDestinationFinalize(dest)
 }
 
+extension LightpaperWallView {
+    /// Composes and travels to a screen without waiting for its photos, which the
+    /// fixture doesn't have.
+    fileprivate func benchShow(_ items: [TileItem]) {
+        glide(to: composeNext(items), rest: 0)
+    }
+}
+
 @main
 enum LayoutBench {
     static func main() throws {
@@ -177,37 +166,29 @@ enum LayoutBench {
         var layoutSeconds = 0.0
         for display in benchDisplays {
             for (screenIndex, screen) in fixture.screens.enumerated() {
-                let items = screen.items.enumerated().map { index, wh in
-                    TileItem(url: URL(fileURLWithPath: "/nonexistent/lightpaper-bench/\(index).jpg"),
-                             pixelWidth: wh[0], pixelHeight: wh[1])
+                let pages = (0..<3).map { page in
+                    fixture.screens[(screenIndex + page) % fixture.screens.count].items.prefix(keptTilesPerScreen).enumerated().map { index, wh in
+                        TileItem(url: URL(fileURLWithPath: "/nonexistent/lightpaper-bench/\(index).jpg"),
+                                 pixelWidth: wh[0], pixelHeight: wh[1], captured: Int64(page * 1000 + index))
+                    }
                 }
                 let frame = NSRect(x: 0, y: 0, width: display.width, height: display.height)
                 let window = FixedScaleWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
                 window.fixedScale = display.scale
-                guard let saver = LightpaperScreenSaverView(frame: frame, isPreview: false) else {
-                    fatalError("saver init failed")
-                }
-                window.contentView = saver
-                let start = Date()
-                guard let tiled = saver.benchPresent(items) else {
-                    fatalError("no tiled gallery")
-                }
-                layoutSeconds += Date().timeIntervalSince(start)
-                guard let rootLayer = saver.layer else { fatalError("no saver layer") }
-                let flipped = !rootLayer.isGeometryFlipped
-                let tiles = tiled.benchTiles.map { tile -> (rect: CGRect, item: TileItem) in
-                    var r = tile.layer.convert(tile.layer.bounds, to: rootLayer)
-                    if flipped {
-                        r.origin.y = display.height - r.maxY
+                let wall = LightpaperWallView(frame: frame)
+                window.contentView = wall
+                for (page, items) in pages.enumerated() {
+                    let start = Date()
+                    wall.benchShow(items)
+                    layoutSeconds += Date().timeIntervalSince(start)
+                    let tiles = wall.tiles.map { (rect: $0.frame, item: $0.tile.item) }
+                    let s = score(tiles: tiles, viewport: frame.size, scale: display.scale)
+                    all.append(s)
+                    if let previewDir {
+                        try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
+                        drawPreview(tiles: tiles, viewport: frame.size, scale: display.scale,
+                                    to: previewDir.appendingPathComponent("\(display.name)-\(screenIndex)-\(screen.month)-\(page).png"))
                     }
-                    return (r, tile.item)
-                }
-                let s = score(tiles: tiles, viewport: frame.size, scale: display.scale)
-                all.append(s)
-                if let previewDir {
-                    try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
-                    drawPreview(tiles: tiles, viewport: frame.size, scale: display.scale,
-                                to: previewDir.appendingPathComponent("\(display.name)-\(screenIndex)-\(screen.month).png"))
                 }
                 window.contentView = nil
             }
@@ -228,8 +209,7 @@ enum LayoutBench {
         print(String(format: "METRIC upscale=%.4f", mean(\.upscale)))
         print(String(format: "METRIC tiles=%.3f", mean(\.count)))
         print(String(format: "METRIC count_term=%.4f", mean(\.countTerm)))
-        print(String(format: "METRIC harmony=%.4f", mean(\.harmony)))
-        print(String(format: "METRIC evenness=%.4f", mean(\.evenness)))
+        print(String(format: "METRIC capture_order=%.4f", mean(\.ordered)))
         print(String(format: "METRIC overlap=%.5f", mean(\.overlap)))
         print(String(format: "METRIC layout_ms=%.2f", 1000 * layoutSeconds / Double(all.count)))
     }

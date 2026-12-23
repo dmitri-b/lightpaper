@@ -1,8 +1,8 @@
 #!/bin/sh
-# Scores the screen saver's mosaic against the chosen look: justified rows, no
-# gaps, full-bleed (no black anywhere), even rows, ~10 photos, minimal crop and
-# enlargement. Runs the real saver source (LightpaperScreenSaverView.presentGallery)
-# offscreen on 32 fixture screens (real preview dimensions) x 6 displays.
+# Scores the screen saver's wall against the chosen look: full-height columns, no
+# gaps, full-bleed (no black anywhere), ~8 photos in view, minimal crop and
+# enlargement. Runs the real saver source (LightpaperWallView) offscreen on 32
+# fixture screens (real preview dimensions) x 6 displays x 3 stops of the wall.
 # Set LAYOUT_PREVIEWS=dir to also dump per-screen layout PNGs.
 set -eu
 
