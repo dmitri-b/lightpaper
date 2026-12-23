@@ -205,14 +205,22 @@ private struct WallColumn {
         var stride = max(CGFloat(items.count) / max(needed, 1), 1)
         var columns: [WallColumn] = []
         var width: CGFloat = 0
+        // How far to look for a photo of the column's orientation. Skipping uses photos
+        // up, so the last resort is to take them as they come.
+        var reach = 6
         while true {
             extra = startExtra
-            columns = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, stride: stride, extra: &extra)
+            let ranOut: Bool
+            (columns, ranOut) = attempt(items, viewport: viewport, scale: scale, target: target, fill: fill, stride: stride, reach: reach, extra: &extra)
             width = columns.reduce(0) { $0 + $1.width }
-            if width >= target * (fill ? 1 : 0.6) || stride <= 1 {
+            if (width >= target * (fill ? 1 : 0.6) && !ranOut) || reach == 1 {
                 break
             }
-            stride = max(stride * 0.8, 1)
+            if stride > 1 {
+                stride = max(stride * 0.8, 1)
+            } else {
+                reach = 1
+            }
         }
         // Too few photos for the screen: widen the columns, which crops, rather than
         // leave part of it black.
@@ -224,6 +232,7 @@ private struct WallColumn {
         return columns
     }
 
+    /// `ranOut` tells that a column went short of the photos it should have stacked.
     private static func attempt(
         _ items: [TileItem],
         viewport: CGSize,
@@ -231,11 +240,13 @@ private struct WallColumn {
         target: CGFloat,
         fill: Bool,
         stride: CGFloat,
+        reach: Int,
         extra: inout Bool
-    ) -> [WallColumn] {
+    ) -> (columns: [WallColumn], ranOut: Bool) {
         let widest = widestColumn(viewport)
         var columns: [WallColumn] = []
         var total: CGFloat = 0
+        var ranOut = false
         // The next photo to pick: `stride` on from the last one, on average.
         var cursor = 0
         var due: CGFloat = 0
@@ -251,9 +262,10 @@ private struct WallColumn {
             // a portrait among landscapes would take most of the column.
             func addNext() -> Bool {
                 guard cursor < items.count else {
+                    ranOut = true
                     return false
                 }
-                let nearby = cursor..<min(cursor + 6, items.count)
+                let nearby = cursor..<min(cursor + reach, items.count)
                 let next = nearby.first { (items[$0].aspect < 1) == portrait } ?? cursor
                 picked.append(items[next])
                 advance(past: next)
@@ -290,7 +302,7 @@ private struct WallColumn {
                 extra.toggle()
             }
         }
-        return columns
+        return (columns, ranOut)
     }
 
     private static func widestColumn(_ viewport: CGSize) -> CGFloat {
@@ -327,13 +339,16 @@ private final class LightpaperWallView: NSView {
         fileprivate let size: CGSize
         fileprivate let scale: CGFloat
         fileprivate let extra: Bool
+        fileprivate let generation: Int
+        fileprivate var isNewScreen = false
 
-        fileprivate init(items: [TileItem], columns: [Column], size: CGSize, scale: CGFloat, extra: Bool) {
+        fileprivate init(items: [TileItem], columns: [Column], size: CGSize, scale: CGFloat, extra: Bool, generation: Int) {
             self.items = items
             self.columns = columns
             self.size = size
             self.scale = scale
             self.extra = extra
+            self.generation = generation
         }
     }
 
@@ -345,7 +360,10 @@ private final class LightpaperWallView: NSView {
     private var shownItems: [TileItem] = []
     private var laidOutSize: CGSize = .zero
     private var laidOutScale: CGFloat = 0
-    private var rebuilds = 0
+    /// The rebuild under way, if any (see `rebuild`).
+    private var pending: Page?
+    /// Counts the walls put up; a page only fits the one it was composed for.
+    private var generation = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -389,24 +407,40 @@ private final class LightpaperWallView: NSView {
 
     /// A display that changed size or scale gets the screen it is on composed anew.
     private func relayoutIfNeeded() {
-        guard !columns.isEmpty, bounds.size != laidOutSize || scale != laidOutScale else {
+        guard !shownItems.isEmpty else {
             return
         }
-        rebuild(shownItems)
+        if let pending {
+            guard pending.size != bounds.size || pending.scale != scale else {
+                return
+            }
+            // Changed back before the rebuild was done: the wall that is up is right.
+            if !pending.isNewScreen, bounds.size == laidOutSize, scale == laidOutScale {
+                self.pending = nil
+                return
+            }
+            rebuild(shownItems, isNewScreen: pending.isNewScreen)
+        } else if bounds.size != laidOutSize || scale != laidOutScale {
+            rebuild(shownItems, isNewScreen: false)
+        }
     }
 
     /// Composes a screen for the display as it is now and swaps it in once its photos
     /// are decoded; what is up stays until then. Only the latest rebuild counts.
-    private func rebuild(_ items: [TileItem]) {
+    private func rebuild(_ items: [TileItem], isNewScreen: Bool) {
+        shownItems = items
         let page = compose(items, opening: true)
-        rebuilds += 1
-        let rebuild = rebuilds
+        pending = page
+        page.isNewScreen = isNewScreen
         decode(page) { [weak self] in
-            guard let self, rebuild == self.rebuilds else {
+            guard let self, self.pending === page else {
+                return
+            }
+            guard page.size == self.bounds.size, page.scale == self.scale else {
+                self.relayoutIfNeeded()
                 return
             }
             self.open(page)
-            self.needsLayout = true
         }
     }
 
@@ -425,6 +459,8 @@ private final class LightpaperWallView: NSView {
 
     /// Puts a screen up at once, as the start of a new wall.
     private func open(_ page: Page) {
+        pending = nil
+        generation += 1
         withoutActions {
             strip.removeAllAnimations()
             columns.forEach { $0.layer.removeFromSuperlayer() }
@@ -441,12 +477,12 @@ private final class LightpaperWallView: NSView {
     /// screen of a wall comes in from the right.
     func glide(to page: Page, rest: CFTimeInterval) {
         // The display changed while the photos were decoding, or just before.
-        guard page.size == bounds.size, page.scale == scale,
+        guard page.size == bounds.size, page.scale == scale, page.generation == generation,
               columns.isEmpty || (laidOutSize == page.size && laidOutScale == page.scale) else {
-            rebuild(page.items)
+            rebuild(page.items, isNewScreen: true)
             return
         }
-        rebuilds += 1
+        pending = nil
         let reduceMotion = prefersReducedMotion()
         let width = bounds.width
         let isFirst = columns.isEmpty
@@ -526,7 +562,7 @@ private final class LightpaperWallView: NSView {
                 return build(column.items, x: x, width: width, height: size.height)
             }
         }
-        return Page(items: items, columns: built, size: size, scale: scale, extra: extra)
+        return Page(items: items, columns: built, size: size, scale: scale, extra: extra, generation: generation)
     }
 
     private func build(_ items: [TileItem], x: CGFloat, width: CGFloat, height: CGFloat) -> Column {
