@@ -484,6 +484,7 @@ private final class LightpaperWallView: NSView {
         }
         pending = nil
         let reduceMotion = prefersReducedMotion()
+        let creep = reduceMotion ? 0 : glideDrift
         let width = bounds.width
         let isFirst = columns.isEmpty
 
@@ -503,9 +504,9 @@ private final class LightpaperWallView: NSView {
 
             let end = columns.last.map { $0.x + $0.width } ?? width
             let previousOffset: CGFloat = isFirst ? -width : 0
-            offset = isFirst ? 0 : max(0, snap(end - width * (1 + glideDrift)))
-            let rested = max(offset, min(offset + width * glideDrift, end - width))
-            strip.position = CGPoint(x: reduceMotion ? -offset : -rested, y: 0)
+            offset = isFirst ? 0 : max(0, snap(end - width * (1 + creep)))
+            let rested = max(offset, min(offset + width * creep, end - width))
+            strip.position = CGPoint(x: -rested, y: 0)
 
             if reduceMotion {
                 columns.forEach { setParallax($0, from: nil, delay: 0) }
@@ -529,7 +530,7 @@ private final class LightpaperWallView: NSView {
             let nearest = columns.first.map { max($0.x - previousOffset, 0) } ?? 0
             for (index, column) in columns.enumerated() {
                 let distance = max(column.x - previousOffset, 0) - nearest
-                let delay = glideStagger * CFTimeInterval(min(distance / width, 2))
+                let delay = glideStagger * CFTimeInterval(min(distance / max(width, 1), 2))
                 let move = CABasicAnimation(keyPath: "position.x")
                 move.isAdditive = true
                 move.fromValue = travel
@@ -548,9 +549,11 @@ private final class LightpaperWallView: NSView {
         let scale = self.scale
         var extra = opening ? false : self.extra
         let end = columns.last.map { $0.x + $0.width } ?? 0
+        // Without the drift there is nothing to bring the last bit into view.
+        let creep = prefersReducedMotion() ? 0 : glideDrift
         let target = opening
-            ? size.width * (1 + glideDrift)
-            : max(offset + size.width * (glideTravel + 1 + glideDrift) - end, 1)
+            ? size.width * (1 + creep)
+            : max(offset + size.width * (glideTravel + 1 + creep) - end, 1)
         let composed = WallColumn.compose(items, viewport: size, scale: scale, target: target, fill: opening, extra: &extra)
         var x: CGFloat = 0
         let built = withoutActions {
@@ -936,7 +939,7 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
     private func showNextScreen() {
         // A stopped view (the host may keep one around) mustn't turn the shared
         // story's pages for nobody.
-        guard !isSwapping, isAnimating else {
+        guard !isSwapping, isAnimating, !bounds.isEmpty else {
             return
         }
         let timeline = self.timeline
@@ -954,8 +957,8 @@ public final class LightpaperScreenSaverView: ScreenSaverView {
         isSwapping = true
 
         let story = isPreview ? StoryTeller.preview : StoryTeller.shared
+        let hidePeople = hidePeopleEnabled()
         story.queue.async { [weak self] in
-            let hidePeople = hidePeopleEnabled()
             let screen = if let timeline {
                 story.nextScreen(in: timeline, hidePeople: hidePeople, onWall: onWall)
             } else {
@@ -2263,19 +2266,18 @@ private func prefersReducedMotion() -> Bool {
 /// An on/off option set with `defaults -currentHost write`. The screen-saver host is
 /// sandboxed and its preferences live in its own container, which that command
 /// doesn't write to, so the user's own preferences file is read as well (the host may
-/// read any file).
+/// read any file). What it says wins. Without `-bool`, `defaults` writes a string.
 private func isOptionOn(_ key: String) -> Bool {
     let domain = "dev.lightpaper.Lightpaper.ScreenSaver"
-    if ScreenSaverDefaults(forModuleWithName: domain)?.bool(forKey: key) == true {
-        return true
-    }
+    let fallback = ScreenSaverDefaults(forModuleWithName: domain)?.bool(forKey: key) ?? false
     var bytes = [UInt8](repeating: 0, count: 16)
     var timeout = timespec(tv_sec: 1, tv_nsec: 0)
     // Not NSHomeDirectory, which is the container.
     guard gethostuuid(&bytes, &timeout) == 0, let home = getpwuid(getuid())?.pointee.pw_dir else {
-        return false
+        return fallback
     }
     let host = NSUUID(uuidBytes: bytes).uuidString
     let path = String(cString: home) + "/Library/Preferences/ByHost/\(domain).\(host).plist"
-    return (NSDictionary(contentsOfFile: path)?[key] as? NSNumber)?.boolValue ?? false
+    let value = NSDictionary(contentsOfFile: path)?[key]
+    return (value as? NSNumber)?.boolValue ?? (value as? NSString)?.boolValue ?? fallback
 }
